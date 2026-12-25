@@ -1,0 +1,225 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+/* 允许通过给 <html> 添加 .dark 类名来手动切换浅色 / 深色模式 */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family:
+      -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable",
+      "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    background-color: #ffffff;
+    color: #1c1917;
+  }
+
+  .dark body {
+    background-color: #0d0d10;
+    color: #f4f4f5;
+  }
+}
+
+/* 极简细腻滚动条（Craft Docs / Apple 风格） */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 113, 108, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 113, 108, 0.42);
+}
+
+/* Notion / Craft 级正文排版 */
+.ai-prose {
+  font-size: 14.5px;
+  line-height: 1.74;
+  word-break: break-word;
+}
+
+.ai-prose p {
+  margin: 0.55em 0;
+}
+
+.ai-prose p:first-child {
+  margin-top: 0;
+}
+
+.ai-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.ai-prose ul,
+.ai-prose ol {
+  margin: 0.6em 0;
+  padding-left: 1.45em;
+}
+
+.ai-prose ul {
+  list-style-type: disc;
+}
+
+.ai-prose ol {
+  list-style-type: decimal;
+}
+
+.ai-prose li {
+  margin: 0.28em 0;
+}
+
+.ai-prose h1,
+.ai-prose h2,
+.ai-prose h3,
+.ai-prose h4 {
+  font-weight: 600;
+  margin-top: 1.15em;
+  margin-bottom: 0.42em;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+.ai-prose h1 {
+  font-size: 1.24em;
+}
+
+.ai-prose h2 {
+  font-size: 1.12em;
+}
+
+.ai-prose h3 {
+  font-size: 1.03em;
+}
+
+.ai-prose hr {
+  border: 0;
+  border-top: 1px solid #e7e5e4;
+  margin: 1.1em 0;
+}
+
+.dark .ai-prose hr {
+  border-top-color: #27272a;
+}
+
+.ai-prose a {
+  color: #4f46e5;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dark .ai-prose a {
+  color: #818cf8;
+}
+
+.ai-prose blockquote {
+  border-left: 3px solid #d6d3d1;
+  padding-left: 0.9em;
+  margin: 0.7em 0;
+  color: #57534e;
+}
+
+.dark .ai-prose blockquote {
+  border-left-color: #3f3f46;
+  color: #a1a1aa;
+}
+
+.ai-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  font-size: 13px;
+}
+
+.ai-prose th,
+.ai-prose td {
+  border: 1px solid #e7e5e4;
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.dark .ai-prose th,
+.dark .ai-prose td {
+  border-color: #27272a;
+}
+
+.ai-prose th {
+  background: #f5f5f4;
+  font-weight: 600;
+}
+
+.dark .ai-prose th {
+  background: #18181b;
+}
+
+/* 优雅的浅色/深色代码语法高亮（Highlight.js 柔和色板） */
+.hljs {
+  color: #292524;
+  background: transparent;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-title.function_ {
+  color: #4f46e5;
+}
+.hljs-string,
+.hljs-attr,
+.hljs-symbol {
+  color: #059669;
+}
+.hljs-number,
+.hljs-literal,
+.hljs-built_in {
+  color: #b45309;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #78716c;
+  font-style: italic;
+}
+.hljs-type,
+.hljs-title.class_ {
+  color: #0284c7;
+}
+
+.dark .hljs {
+  color: #e4e4e7;
+}
+.dark .hljs-keyword,
+.dark .hljs-selector-tag,
+.dark .hljs-title.function_ {
+  color: #a5b4fc;
+}
+.dark .hljs-string,
+.dark .hljs-attr,
+.dark .hljs-symbol {
+  color: #6ee7b7;
+}
+.dark .hljs-number,
+.dark .hljs-literal,
+.dark .hljs-built_in {
+  color: #fcd34d;
+}
+.dark .hljs-comment,
+.dark .hljs-quote {
+  color: #71717a;
+}
+.dark .hljs-type,
+.dark .hljs-title.class_ {
+  color: #7dd3fc;
+}

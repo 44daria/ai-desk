@@ -1,0 +1,256 @@
+import type { AiDeskBridge, AttachmentItem, StreamEvent } from '../types'
+
+/**
+ * 浏览器直访适配层（当通过 http://127.0.0.1:3845 在普通浏览器打开 AI Desk 时自动激活）：
+ * 无缝复用本地轻量 HTTP + SSE 后端，支持 Gemini API 图文多模态流式对话、全 CLI 调度、额度查看与保存本地草稿。
+ */
+export function ensureWebBridge() {
+  if (typeof window === 'undefined' || window.aiDesk) return
+
+  const base =
+    window.location.origin.startsWith('http://127.0.0.1') ||
+    window.location.origin.startsWith('http://localhost')
+      ? window.location.port === '5173'
+        ? 'http://127.0.0.1:3845'
+        : window.location.origin
+      : 'http://127.0.0.1:3845'
+
+  const listeners = new Set<(event: StreamEvent) => void>()
+  let eventSource: EventSource | null = null
+
+  function connectSse() {
+    if (eventSource) return
+    try {
+      eventSource = new EventSource(`${base}/api/stream`)
+      eventSource.addEventListener('agent', (e: MessageEvent) => {
+        try {
+          const payload = JSON.parse(e.data) as StreamEvent
+          for (const cb of listeners) cb(payload)
+        } catch {
+          // ignore
+        }
+      })
+      eventSource.onerror = () => {
+        // 浏览器内置 EventSource 会自动重连
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function apiGet<T>(url: string): Promise<T> {
+    const res = await fetch(`${base}${url}`)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return (await res.json()) as T
+  }
+
+  async function apiPost<T>(url: string, body: unknown): Promise<T> {
+    const res = await fetch(`${base}${url}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    })
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '')
+      throw new Error(txt || `HTTP ${res.status}`)
+    }
+    return (await res.json()) as T
+  }
+
+  function pickBrowserFiles(): Promise<AttachmentItem[]> {
+    return new Promise((resolve) => {
+      const input = document.createElement('input')
+      input.type = 'file'
+      input.multiple = true
+      input.accept =
+        'image/*,.pdf,.md,.txt,.csv,.json,.mp3,.wav,.mp4,.webm,.ts,.tsx,.js,.py'
+      input.onchange = async () => {
+        const files = Array.from(input.files || [])
+        const uploaded: AttachmentItem[] = []
+        for (const f of files) {
+          try {
+            const dataUrl = await new Promise<string>((res, rej) => {
+              const reader = new FileReader()
+              reader.onload = () => res(String(reader.result || ''))
+              reader.onerror = () => rej(reader.error)
+              reader.readAsDataURL(f)
+            })
+            const item = await apiPost<AttachmentItem>('/api/attachments/upload', {
+              dataUrl,
+              name: f.name,
+              mimeType: f.type,
+            })
+            uploaded.push(item)
+          } catch {
+            // ignore
+          }
+        }
+        resolve(uploaded)
+      }
+      input.click()
+    })
+  }
+
+  const bridge: AiDeskBridge = {
+    checkAgents: () => apiGet('/api/agents'),
+    diagnoseAgents: () => apiGet('/api/agents/diagnose'),
+    listAgentModels: (agentId, forceRefresh = false) =>
+      apiGet(
+        `/api/models?agentId=${encodeURIComponent(agentId)}&refresh=${forceRefresh ? '1' : '0'}`,
+      ),
+    fetchAllQuotas: () => apiGet('/api/quotas'),
+    getServerInfo: async () => {
+      const h = await apiGet<{
+        url: string
+        port: number
+        geminiApiConfigured: boolean
+        defaultDraftsDir: string
+      }>('/api/health')
+      return {
+        running: true,
+        url: h.url,
+        port: h.port,
+        geminiApiConfigured: h.geminiApiConfigured,
+        defaultDraftsDir: h.defaultDraftsDir,
+      }
+    },
+    getDraftsConfig: () => apiGet('/api/drafts/config'),
+    listLocalDrafts: (dirPath = '') =>
+      apiGet(`/api/drafts/list?dir=${encodeURIComponent(dirPath)}`),
+    saveLocalDraft: (payload) => apiPost('/api/drafts/save', payload),
+    pickDraftsDir: async () => null,
+
+    pingAgent: (agentId, cwd) => apiPost('/api/agents/ping', { agentId, cwd }),
+    loadCustomAcpAgents: () => apiGet('/api/acp'),
+    saveCustomAcpAgents: async (list) => {
+      const r = await apiPost<{ ok: boolean }>('/api/acp', list)
+      return r.ok
+    },
+    testAcpAgent: async () => ({
+      ok: false,
+      error: '请在 Electron 桌面端窗口中测试自定义 ACP 智能体',
+    }),
+    runPrompt: (params) => {
+      connectSse()
+      return apiPost('/api/agent/run', params)
+    },
+    cancelRun: async (requestId) => {
+      const r = await apiPost<{ ok: boolean }>('/api/agent/cancel', { requestId })
+      return r.ok
+    },
+    runWorkspaceCommand: (cwd, commandLine) =>
+      apiPost('/api/terminal/run', { cwd, commandLine }),
+    onStreamEvent: (callback) => {
+      connectSse()
+      listeners.add(callback)
+      return () => {
+        listeners.delete(callback)
+      }
+    },
+
+    loadThreads: () => apiGet('/api/threads'),
+    saveThreads: async (threads) => {
+      const r = await apiPost<{ ok: boolean }>('/api/threads', threads)
+      return r.ok
+    },
+    loadPrompts: () => apiGet('/api/prompts'),
+    savePrompts: async (prompts) => {
+      const r = await apiPost<{ ok: boolean }>('/api/prompts', prompts)
+      return r.ok
+    },
+
+    saveAttachmentDataUrl: (payload) => apiPost('/api/attachments/upload', payload),
+    pickAttachments: () => pickBrowserFiles(),
+    attachLocalFile: async () => {
+      throw new Error('浏览器模式请使用拖拽或点击上传多模态文件')
+    },
+    listCaptureSources: async () => [],
+    captureScreen: async () => null,
+
+    getDefaultWorkspace: async () => {
+      const r = await apiGet<{ cwd: string }>('/api/workspace/default')
+      return r.cwd
+    },
+    pickWorkspace: async () => null,
+    registerWorkspace: async () => true,
+    listWorkspaceFiles: (cwd) =>
+      apiGet(`/api/workspace/files?cwd=${encodeURIComponent(cwd)}`),
+    readWorkspaceFile: (cwd, relPath) =>
+      apiPost('/api/workspace/read', { cwd, relPath }),
+    saveWorkspaceFile: (cwd, relPath, content) =>
+      apiPost('/api/workspace/save', { cwd, relPath, content }),
+    getGitStatus: (cwd) => apiGet(`/api/git/status?cwd=${encodeURIComponent(cwd)}`),
+    getGitDiff: async () => ({ isGitRepo: false, diff: '' }),
+    stageGitFiles: (cwd) => apiGet(`/api/git/status?cwd=${encodeURIComponent(cwd)}`),
+    unstageGitFiles: (cwd) => apiGet(`/api/git/status?cwd=${encodeURIComponent(cwd)}`),
+    discardGitFile: (cwd) => apiGet(`/api/git/status?cwd=${encodeURIComponent(cwd)}`),
+    commitGitChanges: async () => {
+      throw new Error('Git 提交请在桌面窗口中使用')
+    },
+    createGitWorktree: async () => {
+      throw new Error('Worktree 请在桌面窗口中使用')
+    },
+    removeGitWorktree: async () => [],
+    prepareArenaIsolatedWorkspace: async (baseCwd) => ({
+      cwd: baseCwd,
+      isWorktree: false,
+      branch: null,
+    }),
+    diffArenaIsolatedWorkspace: async () => ({ diff: '', changedFiles: [] }),
+    applyArenaWinnerToWorkspace: async () => ({ ok: false, appliedFiles: 0 }),
+    cleanupArenaIsolatedWorkspace: async () => ({ ok: true }),
+    inspectGovernance: (cwd) =>
+      apiGet(`/api/governance/inspect?cwd=${encodeURIComponent(cwd)}`),
+    saveRuleFile: async () => ({ ok: false, path: '' }),
+
+    createCheckpoint: async () => ({
+      id: `web-${Date.now()}`,
+      label: 'Web Mode',
+      agentId: 'gemini',
+      createdAt: Date.now(),
+      fileCount: 0,
+    }),
+    listCheckpoints: (cwd) =>
+      apiGet(`/api/checkpoints/list?cwd=${encodeURIComponent(cwd)}`),
+    diffCheckpoint: async () => ({
+      checkpoint: {
+        id: '',
+        label: '',
+        agentId: 'gemini',
+        createdAt: Date.now(),
+        fileCount: 0,
+      },
+      changes: [],
+    }),
+    restoreCheckpoint: async () => ({
+      ok: false,
+      restoredCount: 0,
+      removedCount: 0,
+      targetLabel: '',
+    }),
+
+    setAlwaysOnTop: async () => false,
+    notifyDesktop: async () => false,
+    exportMarkdown: async (suggestedName, content) => {
+      const saved = await apiPost<{ ok: boolean; path: string }>('/api/drafts/save', {
+        filename: suggestedName,
+        content,
+      })
+      return { ok: saved.ok, path: saved.path }
+    },
+    revealInExplorer: async (targetPath) => {
+      const r = await apiPost<{ ok: boolean }>('/api/shell/reveal', { targetPath })
+      return r.ok
+    },
+    openInExplorer: async (targetPath) => {
+      const r = await apiPost<{ ok: boolean }>('/api/shell/reveal', { targetPath })
+      return r.ok
+    },
+    openExternalUrl: async (url) => {
+      window.open(url, '_blank', 'noopener,noreferrer')
+      return true
+    },
+  }
+
+  window.aiDesk = bridge
+}

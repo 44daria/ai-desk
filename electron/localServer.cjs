@@ -1,0 +1,610 @@
+const http = require('http')
+const fs = require('fs')
+const path = require('path')
+const os = require('os')
+const { spawn } = require('child_process')
+const store = require('./store.cjs')
+const cliRunner = require('./cliRunner.cjs')
+const geminiApi = require('./geminiApi.cjs')
+const quotaEngine = require('./quotaEngine.cjs')
+const draftsEngine = require('./draftsEngine.cjs')
+const workspaceEngine = require('./workspaceEngine.cjs')
+const checkpointEngine = require('./checkpointEngine.cjs')
+const { isPathSameOrInside, isSafeExistingLocalPath } = require('./pathSafety.cjs')
+
+const DEFAULT_HOST = '127.0.0.1'
+const DEFAULT_PORT = Number(process.env.AI_DESK_PORT || 3845)
+const MAX_BODY_BYTES = 36 * 1024 * 1024 // 支持多张高分辨率动漫原图 base64 上传
+
+const MIME_MAP = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.pdf': 'application/pdf',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+}
+
+// SSE 全局订阅连接池（用于 Web 端实时接收所有本地 AI / Gemini 流式输出）
+const sseClients = new Set()
+let activeServer = null
+let activePort = DEFAULT_PORT
+
+function broadcastSseEvent(payload) {
+  const frame = `event: agent\ndata: ${JSON.stringify(payload)}\n\n`
+  for (const res of sseClients) {
+    try {
+      res.write(frame)
+    } catch {
+      sseClients.delete(res)
+    }
+  }
+}
+
+function setCorsHeaders(req, res) {
+  const origin = req.headers.origin || ''
+  if (
+    !origin ||
+    origin.startsWith('http://127.0.0.1') ||
+    origin.startsWith('http://localhost') ||
+    origin === 'null'
+  ) {
+    res.setHeader('Access-Control-Allow-Origin', origin || '*')
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data)
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  })
+  res.end(body)
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let total = 0
+    req.on('data', (chunk) => {
+      total += chunk.length
+      if (total > MAX_BODY_BYTES) {
+        reject(new Error('请求体超过 36MB 限制'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (chunks.length === 0) return resolve({})
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      } catch {
+        reject(new Error('JSON 格式解析失败'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function getDefaultDataRoot() {
+  const appData =
+    process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
+  return path.join(appData, 'ai-desk', 'ai-desk-data')
+}
+
+function getDistDir() {
+  return path.resolve(__dirname, '..', 'dist')
+}
+
+function revealInOsExplorer(targetPath) {
+  if (!isSafeExistingLocalPath(targetPath)) return false
+  const resolved = path.resolve(targetPath)
+  const stat = fs.statSync(resolved)
+  if (process.platform === 'win32') {
+    if (stat.isDirectory()) {
+      spawn('explorer.exe', [resolved], { detached: true, stdio: 'ignore' }).unref()
+    } else {
+      spawn('explorer.exe', ['/select,', resolved], {
+        detached: true,
+        stdio: 'ignore',
+      }).unref()
+    }
+    return true
+  }
+  return false
+}
+
+function rewriteAttachmentAssetUrl(att) {
+  if (!att || !att.path) return att
+  return {
+    ...att,
+    assetUrl: `/api/asset?path=${encodeURIComponent(att.path)}`,
+  }
+}
+
+async function handleApiRequest(req, res, parsedUrl, distDir) {
+  const pathname = parsedUrl.pathname
+  const method = req.method || 'GET'
+
+  setCorsHeaders(req, res)
+  if (method === 'OPTIONS') {
+    res.writeHead(204)
+    res.end()
+    return true
+  }
+
+  // 1. 健康检查（绝不暴露 GEMINI_API_KEY 原文）
+  if (pathname === '/api/health' && method === 'GET') {
+    const draftsCfg = draftsEngine.getDraftsConfig()
+    sendJson(res, 200, {
+      ok: true,
+      service: 'AI Desk Local Multimodal Backend',
+      url: `http://${DEFAULT_HOST}:${activePort}`,
+      port: activePort,
+      geminiApiConfigured: geminiApi.hasGeminiApiKey(),
+      defaultDraftsDir: draftsCfg.defaultDir,
+      draftsDirExists: draftsCfg.exists,
+      timestamp: Date.now(),
+    })
+    return true
+  }
+
+  // 2. 专用 Gemini 多模态图文直连 SSE 接口（直读 process.env.GEMINI_API_KEY）
+  if (pathname === '/api/gemini/models' && method === 'GET') {
+    const catalog = await geminiApi.listGeminiApiModels()
+    sendJson(res, 200, catalog)
+    return true
+  }
+
+  if (pathname === '/api/gemini/chat' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const requestId =
+      body.requestId || `gem-http-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    })
+
+    const abortController = new AbortController()
+    req.on('close', () => abortController.abort())
+
+    await geminiApi.streamGeminiChat(
+      {
+        requestId,
+        prompt: body.prompt || '',
+        model: body.model || null,
+        effort: body.effort || null,
+        sessionId: body.sessionId || null,
+        attachments: Array.isArray(body.attachments) ? body.attachments : [],
+        images: Array.isArray(body.images) ? body.images : [],
+        history: Array.isArray(body.history) ? body.history : null,
+        systemPrompt: body.systemPrompt || null,
+        signal: abortController.signal,
+      },
+      (ev) => {
+        if (!res.writableEnded) {
+          res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`)
+        }
+      },
+    )
+
+    if (!res.writableEnded) res.end()
+    return true
+  }
+
+  // 3. 保存到本地草稿（优先 AI_DESK_DRAFTS_DIR，默认 Documents/AI-Desk-Drafts）
+  if (pathname === '/api/drafts/config' && method === 'GET') {
+    sendJson(res, 200, draftsEngine.getDraftsConfig())
+    return true
+  }
+
+  if (pathname === '/api/drafts/list' && method === 'GET') {
+    const dir = parsedUrl.searchParams.get('dir') || ''
+    sendJson(res, 200, draftsEngine.listLocalDrafts(dir))
+    return true
+  }
+
+  if (pathname === '/api/drafts/save' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const result = draftsEngine.saveLocalDraft({
+      title: body.title || '',
+      filename: body.filename || '',
+      content: body.content ?? '',
+      dirPath: body.dirPath || '',
+      attachments: Array.isArray(body.attachments) ? body.attachments : [],
+      copyAttachments: body.copyAttachments !== false,
+      overwrite: Boolean(body.overwrite),
+    })
+    sendJson(res, 200, result)
+    return true
+  }
+
+  // 4. 全引擎 CLI / 模型 / 额度 / 流式事件总线（供浏览器访问 http://127.0.0.1:3845 完整复用 AI Desk 桌面界面）
+  if (pathname === '/api/stream' && method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    })
+    res.write(': connected\n\n')
+    sseClients.add(res)
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(': ping\n\n')
+    }, 20000)
+    req.on('close', () => {
+      clearInterval(heartbeat)
+      sseClients.delete(res)
+    })
+    return true
+  }
+
+  if (pathname === '/api/agents' && method === 'GET') {
+    sendJson(res, 200, await cliRunner.checkAllAgents())
+    return true
+  }
+
+  if (pathname === '/api/agents/diagnose' && method === 'GET') {
+    sendJson(res, 200, await cliRunner.diagnoseAgents())
+    return true
+  }
+
+  if (pathname === '/api/models' && method === 'GET') {
+    const agentId = parsedUrl.searchParams.get('agentId') || 'gemini'
+    const refresh = parsedUrl.searchParams.get('refresh') === '1'
+    sendJson(res, 200, await cliRunner.listAgentModels(agentId, refresh))
+    return true
+  }
+
+  if (pathname === '/api/quotas' && method === 'GET') {
+    sendJson(res, 200, await quotaEngine.fetchAllQuotas())
+    return true
+  }
+
+  if (pathname === '/api/agents/ping' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await cliRunner.pingAgent(body.agentId, body.cwd || draftsEngine.getDefaultDraftsDir()))
+    return true
+  }
+
+  if (pathname === '/api/agent/run' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const result = await cliRunner.startRun(body, (ev) => {
+      broadcastSseEvent(ev)
+    })
+    sendJson(res, 200, result)
+    return true
+  }
+
+  if (pathname === '/api/agent/cancel' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, { ok: cliRunner.cancelRun(body.requestId) })
+    return true
+  }
+
+  // 5. 会话、模板、ACP 持久化
+  if (pathname === '/api/threads' && method === 'GET') {
+    const threads = store.loadThreads().map((th) => ({
+      ...th,
+      messages: (th.messages || []).map((m) => ({
+        ...m,
+        attachments: m.attachments
+          ? m.attachments.map(rewriteAttachmentAssetUrl)
+          : undefined,
+      })),
+    }))
+    sendJson(res, 200, threads)
+    return true
+  }
+
+  if (pathname === '/api/threads' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, { ok: store.saveThreads(Array.isArray(body) ? body : body.threads || []) })
+    return true
+  }
+
+  if (pathname === '/api/prompts' && method === 'GET') {
+    sendJson(res, 200, store.loadPrompts())
+    return true
+  }
+
+  if (pathname === '/api/prompts' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, { ok: store.savePrompts(Array.isArray(body) ? body : body.prompts || []) })
+    return true
+  }
+
+  if (pathname === '/api/acp' && method === 'GET') {
+    sendJson(res, 200, store.loadCustomAcpAgents())
+    return true
+  }
+
+  if (pathname === '/api/acp' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const ok = store.saveCustomAcpAgents(Array.isArray(body) ? body : body.list || [])
+    cliRunner.clearBinCache()
+    sendJson(res, 200, { ok })
+    return true
+  }
+
+  // 6. 多模态附件上传与本地安全读取（严格限制仅读取附件目录与草稿目录）
+  if (pathname === '/api/attachments/upload' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const att = store.saveAttachmentFromDataUrl({
+      dataUrl: body.dataUrl,
+      name: body.name || `upload-${Date.now()}.png`,
+      mimeType: body.mimeType,
+    })
+    sendJson(res, 200, rewriteAttachmentAssetUrl(att))
+    return true
+  }
+
+  if (pathname === '/api/asset' && method === 'GET') {
+    const rawPath = parsedUrl.searchParams.get('path') || ''
+    if (!rawPath || !isSafeExistingLocalPath(rawPath)) {
+      res.writeHead(403)
+      res.end('Forbidden')
+      return true
+    }
+    const resolved = path.resolve(rawPath)
+    const allowAttachments = isPathSameOrInside(store.getAttachmentsDir(), resolved)
+    const allowDrafts = isPathSameOrInside(draftsEngine.getDefaultDraftsDir(), resolved)
+    const allowProject = isPathSameOrInside(path.resolve(__dirname, '..'), resolved)
+    if (!allowAttachments && !allowDrafts && !allowProject) {
+      res.writeHead(403)
+      res.end('Forbidden')
+      return true
+    }
+    const ext = path.extname(resolved).toLowerCase()
+    res.writeHead(200, {
+      'Content-Type': MIME_MAP[ext] || 'application/octet-stream',
+      'Cache-Control': 'private, max-age=300',
+    })
+    fs.createReadStream(resolved).pipe(res)
+    return true
+  }
+
+  // 7. 工作区读写、Git、检查点、资源管理器定位
+  if (pathname === '/api/workspace/default' && method === 'GET') {
+    const defaultDrafts = draftsEngine.getDefaultDraftsDir()
+    const def = fs.existsSync(defaultDrafts)
+      ? defaultDrafts
+      : path.resolve(__dirname, '..')
+    sendJson(res, 200, { cwd: def })
+    return true
+  }
+
+  if (pathname === '/api/workspace/files' && method === 'GET') {
+    const cwd = parsedUrl.searchParams.get('cwd') || draftsEngine.getDefaultDraftsDir()
+    sendJson(res, 200, await workspaceEngine.listWorkspaceFiles(cwd))
+    return true
+  }
+
+  if (pathname === '/api/workspace/read' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const file = await workspaceEngine.readWorkspaceFile(body.cwd, body.relPath)
+    if (file.absPath && file.assetUrl) {
+      file.assetUrl = `/api/asset?path=${encodeURIComponent(file.absPath)}`
+    }
+    sendJson(res, 200, file)
+    return true
+  }
+
+  if (pathname === '/api/workspace/save' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await workspaceEngine.saveWorkspaceFile(body.cwd, body.relPath, body.content))
+    return true
+  }
+
+  if (pathname === '/api/git/status' && method === 'GET') {
+    const cwd = parsedUrl.searchParams.get('cwd') || ''
+    sendJson(res, 200, await workspaceEngine.getGitStatus(cwd))
+    return true
+  }
+
+  if (pathname === '/api/checkpoints/list' && method === 'GET') {
+    const cwd = parsedUrl.searchParams.get('cwd') || ''
+    sendJson(res, 200, await checkpointEngine.listCheckpoints(cwd))
+    return true
+  }
+
+  if (pathname === '/api/governance/inspect' && method === 'GET') {
+    const cwd = parsedUrl.searchParams.get('cwd') || ''
+    sendJson(res, 200, await workspaceEngine.inspectGovernance(cwd))
+    return true
+  }
+
+  if (pathname === '/api/terminal/run' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await cliRunner.runWorkspaceShellCommand(body.cwd, body.commandLine))
+    return true
+  }
+
+  if (pathname === '/api/shell/reveal' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, { ok: revealInOsExplorer(body.targetPath) })
+    return true
+  }
+
+  // 非 /api/* 路由交给静态 GUI 托管
+  if (pathname.startsWith('/api/')) {
+    sendJson(res, 404, { ok: false, error: `未知接口：${pathname}` })
+    return true
+  }
+
+  // 8. 静态托管已构建的 AI Desk 桌面 GUI（dist/）
+  if (!fs.existsSync(distDir)) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(
+      '<h1>AI Desk Local Backend Running</h1><p>Frontend dist/ not built yet. Run <code>npm run build</code>.</p>',
+    )
+    return true
+  }
+
+  const relUrlPath = pathname === '/' ? '/index.html' : pathname
+  const candidate = path.resolve(distDir, `.${relUrlPath}`)
+  if (!isPathSameOrInside(distDir, candidate)) {
+    res.writeHead(403)
+    res.end('Forbidden')
+    return true
+  }
+
+  const finalFile =
+    fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+      ? candidate
+      : path.join(distDir, 'index.html')
+
+  const ext = path.extname(finalFile).toLowerCase()
+  res.writeHead(200, {
+    'Content-Type': MIME_MAP[ext] || 'application/octet-stream',
+    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000',
+  })
+  fs.createReadStream(finalFile).pipe(res)
+  return true
+}
+
+/**
+ * 启动本地轻量后端 HTTP + SSE 服务（仅监听 127.0.0.1，支持内嵌于 Electron 或独立命令行运行）
+ */
+function startLocalServer(options = {}) {
+  if (activeServer) {
+    return Promise.resolve({
+      ok: true,
+      url: `http://${DEFAULT_HOST}:${activePort}`,
+      port: activePort,
+      reused: true,
+    })
+  }
+
+  const port = Number(options.port || DEFAULT_PORT)
+  const distDir = options.distDir || getDistDir()
+  if (options.dataRoot) {
+    store.setDataRoot(options.dataRoot)
+  } else if (!store.getDataRoot || !fs.existsSync(store.getAttachmentsDir())) {
+    try {
+      store.setDataRoot(getDefaultDataRoot())
+    } catch {
+      // ignore if already initialized
+    }
+  }
+
+  // 启动时确保检查一次环境变量（不打印密钥）
+  geminiApi.hasGeminiApiKey()
+
+  return new Promise((resolve) => {
+    const server = http.createServer(async (req, res) => {
+      try {
+        const parsedUrl = new URL(req.url || '/', `http://${DEFAULT_HOST}:${port}`)
+        await handleApiRequest(req, res, parsedUrl, distDir)
+      } catch (err) {
+        if (!res.headersSent) {
+          sendJson(res, 500, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        } else if (!res.writableEnded) {
+          res.end()
+        }
+      }
+    })
+
+    server.on('error', (err) => {
+      if (err && err.code === 'EADDRINUSE') {
+        // 如果端口已被同机另一个 AI Desk 后端占用，和平复用该地址而不是崩溃
+        activePort = port
+        resolve({
+          ok: true,
+          url: `http://${DEFAULT_HOST}:${port}`,
+          port,
+          alreadyRunning: true,
+        })
+      } else {
+        resolve({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          url: null,
+          port,
+        })
+      }
+    })
+
+    server.listen(port, DEFAULT_HOST, () => {
+      activeServer = server
+      activePort = port
+      resolve({
+        ok: true,
+        url: `http://${DEFAULT_HOST}:${port}`,
+        port,
+        alreadyRunning: false,
+      })
+    })
+  })
+}
+
+function stopLocalServer() {
+  if (!activeServer) return
+  for (const res of sseClients) {
+    try {
+      res.end()
+    } catch {
+      // ignore
+    }
+  }
+  sseClients.clear()
+  try {
+    activeServer.close()
+  } catch {
+    // ignore
+  }
+  activeServer = null
+}
+
+function getServerInfo() {
+  return {
+    running: Boolean(activeServer),
+    url: `http://${DEFAULT_HOST}:${activePort}`,
+    port: activePort,
+    geminiApiConfigured: geminiApi.hasGeminiApiKey(),
+    defaultDraftsDir: draftsEngine.getDefaultDraftsDir(),
+  }
+}
+
+// 支持作为独立轻量后端直接运行：`node electron/localServer.cjs`
+if (require.main === module) {
+  store.setDataRoot(getDefaultDataRoot())
+  startLocalServer().then((info) => {
+    if (!info.ok) {
+      console.error(`[AI Desk Local Server] 启动失败: ${info.error}`)
+      process.exit(1)
+    }
+    const status = getServerInfo()
+    console.log(
+      `[AI Desk Local Server] 已启动: ${info.url} | GEMINI_API_KEY=${status.geminiApiConfigured ? 'OK' : 'MISSING'} | Drafts=${status.defaultDraftsDir}`,
+    )
+  })
+}
+
+module.exports = {
+  DEFAULT_PORT,
+  startLocalServer,
+  stopLocalServer,
+  getServerInfo,
+}

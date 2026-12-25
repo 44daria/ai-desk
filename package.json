@@ -1,0 +1,92 @@
+{
+  "name": "ai-desk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "author": "44daria",
+  "license": "MIT",
+  "homepage": "https://github.com/44daria/ai-desk",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/44daria/ai-desk.git"
+  },
+  "description": "Multimodal Local AI Unified Desktop Command Center (Antigravity / Codex / Claude Code / Gemini API / Custom ACP)",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev:vite": "vite --port 5173 --strictPort",
+    "dev:electron": "wait-on http://localhost:5173 && electron . --dev",
+    "dev": "concurrently -k -n VITE,ELECTRON -c cyan,green \"npm:dev:vite\" \"npm:dev:electron\"",
+    "server": "node electron/localServer.cjs",
+    "build": "tsc --noEmit && vite build",
+    "start": "electron .",
+    "pack:win": "npm run build && electron-builder --win nsis dir"
+  },
+  "build": {
+    "appId": "com.aidesk.desktop",
+    "productName": "AI Desk",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "build/icon.ico",
+      "build/icon.png",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "AI Desk"
+    }
+  },
+  "dependencies": {
+    "diff": "^10.0.1",
+    "highlight.js": "^11.13.0",
+    "katex": "^0.19.1",
+    "lucide-react": "^0.511.0",
+    "mermaid": "^13.0.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.4",
+    "@types/diff": "^7.0.2",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "electron": "^35.2.0",
+    "electron-builder": "^26.18.0",
+    "tailwindcss": "^4.1.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.2",
+    "wait-on": "^8.0.3"
+  }
+}
