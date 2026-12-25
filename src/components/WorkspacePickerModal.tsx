@@ -14,12 +14,15 @@ import {
   Star,
   FolderOpen,
   Loader2,
+  Zap,
+  ChevronDown,
 } from 'lucide-react'
 import type { CloudDriveStatus, WorkspaceFileEntry } from '../types'
 
 interface WorkspacePickerModalProps {
   open: boolean
   currentWorkspace: string
+  purpose?: 'switch' | 'add-project'
   onClose: () => void
   onSelectWorkspace: (nextWorkspace: string, setAsDefault?: boolean) => void
 }
@@ -45,9 +48,11 @@ function getParentCloudUri(uri: string): string | null {
 export function WorkspacePickerModal({
   open,
   currentWorkspace,
+  purpose = 'switch',
   onClose,
   onSelectWorkspace,
 }: WorkspacePickerModalProps) {
+  const isAddProject = purpose === 'add-project'
   const [tab, setTab] = useState<'cloud' | 'local'>('cloud')
   const [status, setStatus] = useState<CloudDriveStatus | null>(null)
   const [loadingStatus, setLoadingStatus] = useState(false)
@@ -60,13 +65,32 @@ export function WorkspacePickerModal({
   const [authorizing, setAuthorizing] = useState(false)
   const [localInput, setLocalInput] = useState('')
   const [savingDefault, setSavingDefault] = useState(false)
+  const [showAccel, setShowAccel] = useState(false)
+  const [clientIdInput, setClientIdInput] = useState('')
+  const [clientSecretInput, setClientSecretInput] = useState('')
+  const [savingCreds, setSavingCreds] = useState(false)
+  const [credsMessage, setCredsMessage] = useState<string | null>(null)
 
   const loadFolders = useCallback(async (uri: string, forceRefresh = false) => {
     if (!window.aiDesk?.listCloudFolders) return
     setLoadingFolders(true)
     setFolderError(null)
     try {
-      const res = await window.aiDesk.listCloudFolders(uri, forceRefresh)
+      const timeoutPromise = new Promise<never>((_res, rej) =>
+        setTimeout(
+          () =>
+            rej(
+              new Error(
+                'Google Drive 目录读取超时（18s，可能是公共 OAuth 限速或代理波动）。可点击「立即重试」或展开下方「云端提速设置」配置免费专属 client_id。',
+              ),
+            ),
+          18000,
+        ),
+      )
+      const res = await Promise.race([
+        window.aiDesk.listCloudFolders(uri, forceRefresh),
+        timeoutPromise,
+      ])
       setFolders(res.folders || [])
     } catch (err) {
       setFolders([])
@@ -212,6 +236,35 @@ export function WorkspacePickerModal({
     }
   }
 
+  const handleSaveCredentials = async () => {
+    if (!window.aiDesk?.updateCloudCredentials) return
+    setSavingCreds(true)
+    setCredsMessage(null)
+    try {
+      const res = await window.aiDesk.updateCloudCredentials(
+        clientIdInput.trim(),
+        clientSecretInput.trim(),
+      )
+      if (!res.ok) {
+        setCredsMessage(res.error || '保存失败')
+      } else {
+        setCredsMessage(
+          res.hasCustomClientId
+            ? '已写入专属 OAuth Client ID（后续 Google Drive 列表与同步将彻底绕开公共限速）'
+            : '已恢复 rclone 默认公共凭据',
+        )
+        setClientIdInput('')
+        setClientSecretInput('')
+        await loadStatus()
+        await loadFolders(browsingUri, true)
+      }
+    } catch (err) {
+      setCredsMessage(err instanceof Error ? err.message : '保存凭据失败')
+    } finally {
+      setSavingCreds(false)
+    }
+  }
+
   const handleApplyLocal = async (setAsDefaultLocal = false) => {
     const trimmed = localInput.trim()
     if (!trimmed) return
@@ -246,13 +299,21 @@ export function WorkspacePickerModal({
             </div>
             <div>
               <h2 className="text-sm font-semibold text-stone-900 dark:text-zinc-100">
-                工作区切换（默认云端优先 · 支持随时切本地）
+                {isAddProject
+                  ? '添加项目文件夹（支持 Google Drive 云端与本地目录）'
+                  : '工作区切换（默认云端优先 · 支持随时切本地）'}
               </h2>
               <p className="text-[11px] text-stone-500 dark:text-zinc-400">
-                当前工作区：
-                <code className="font-mono text-sky-700 dark:text-sky-400">
-                  {currentWorkspace || 'gdrive://'}
-                </code>
+                {isAddProject
+                  ? '选择任意云端目录或本机工程目录加入左侧「项目」分组，一键管理多会话'
+                  : (
+                    <>
+                      当前工作区：
+                      <code className="font-mono text-sky-700 dark:text-sky-400">
+                        {currentWorkspace || 'gdrive://'}
+                      </code>
+                    </>
+                  )}
               </p>
             </div>
           </div>
@@ -391,8 +452,16 @@ export function WorkspacePickerModal({
               )}
 
               {folderError && (
-                <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
-                  {folderError}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                  <span className="min-w-0 flex-1 leading-relaxed">{folderError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadFolders(browsingUri, true)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-700"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    立即重试
+                  </button>
                 </div>
               )}
 
@@ -514,6 +583,64 @@ export function WorkspacePickerModal({
                       {creatingFolder ? '创建中…' : '新建'}
                     </button>
                   </div>
+
+                  {/* P0-2：可选专属 OAuth Client ID 提速设置（彻底告别 rclone 公共限速） */}
+                  <div className="rounded-xl border border-stone-200/80 bg-white/80 dark:border-zinc-800 dark:bg-zinc-900/60">
+                    <button
+                      type="button"
+                      onClick={() => setShowAccel((v) => !v)}
+                      className="flex w-full items-center justify-between px-3 py-2 text-left text-[11.5px] font-medium text-stone-600 hover:text-stone-900 dark:text-zinc-300 dark:hover:text-zinc-100"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Zap className="h-3.5 w-3.5 text-amber-500" />
+                        云端提速设置（可选：配置专属免费 Google OAuth Client ID）
+                        {status?.hasCustomClientId && (
+                          <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                            已提速
+                          </span>
+                        )}
+                      </span>
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 transition ${showAccel ? 'rotate-180' : ''}`}
+                      />
+                    </button>
+                    {showAccel && (
+                      <div className="space-y-2 border-t border-stone-200/70 px-3 py-2.5 text-[11px] text-stone-500 dark:border-zinc-800 dark:text-zinc-400">
+                        <p className="leading-relaxed">
+                          AI Desk 已启用本地持久化目录缓存实现秒开；若需强制刷新时也秒级响应，可在 Google Cloud Console 免费创建一个桌面端 OAuth Client ID（留空保存可还原默认）。
+                        </p>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <input
+                            type="text"
+                            value={clientIdInput}
+                            onChange={(e) => setClientIdInput(e.target.value)}
+                            placeholder="Google OAuth Client ID"
+                            className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-stone-800 outline-none focus:border-sky-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                          />
+                          <input
+                            type="password"
+                            value={clientSecretInput}
+                            onChange={(e) => setClientSecretInput(e.target.value)}
+                            placeholder="Google OAuth Client Secret"
+                            className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-stone-800 outline-none focus:border-sky-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] text-emerald-600 dark:text-emerald-400">
+                            {credsMessage || '凭据仅保存在本机 rclone 配置中，绝不上传或写入代码库'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={savingCreds}
+                            onClick={() => void handleSaveCredentials()}
+                            className="shrink-0 rounded-lg bg-sky-600 px-3 py-1 text-[11px] font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                          >
+                            {savingCreds ? '保存中…' : '保存并刷新'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </>
               )}
             </div>
@@ -593,7 +720,7 @@ export function WorkspacePickerModal({
                   className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-sky-700 disabled:opacity-45"
                 >
                   <Cloud className="h-3.5 w-3.5" />
-                  使用此云端目录
+                  {isAddProject ? '添加此云端项目' : '使用此云端目录'}
                 </button>
               </div>
             </>
@@ -622,7 +749,7 @@ export function WorkspacePickerModal({
                   className="inline-flex items-center gap-1.5 rounded-xl bg-stone-900 px-4 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-stone-800 disabled:opacity-45 dark:bg-zinc-100 dark:text-zinc-900"
                 >
                   <HardDrive className="h-3.5 w-3.5" />
-                  切到此本地目录
+                  {isAddProject ? '添加此本地项目' : '切到此本地目录'}
                 </button>
               </div>
             </>

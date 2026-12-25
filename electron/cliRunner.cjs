@@ -1118,6 +1118,7 @@ async function startRun(
     effort = null,
     skills = [],
     extraDirs = [],
+    fallbackContext = '',
   },
   onEvent,
 ) {
@@ -1220,6 +1221,8 @@ async function startRun(
         bin,
         prompt,
         cwd: workingDir,
+        cloudWorkspaceUri: cloudDriveEngine.isCloudPath(cwd) ? cwd : null,
+        fallbackContext,
         mode,
         sessionId,
         attachments,
@@ -1233,6 +1236,14 @@ async function startRun(
   }
 
   const startedAt = Date.now()
+  const cloudWorkspaceUri = cloudDriveEngine.isCloudPath(cwd) ? cwd : null
+  const preCloudSnapshot =
+    cloudWorkspaceUri && mode !== 'safe'
+      ? cloudDriveEngine.snapshotLocalCacheWorkspace()
+      : null
+  if (model && model !== 'default') {
+    onEvent({ requestId, agentId, type: 'model_used', model })
+  }
   let spec
   try {
     spec = buildSpawnSpec({
@@ -1355,7 +1366,7 @@ async function startRun(
       })
     })
 
-    child.on('close', (code) => {
+    child.on('close', async (code) => {
       if (stdoutRemainder.trim()) {
         parseJsonEvent(agentId, stdoutRemainder, state)
       }
@@ -1435,6 +1446,40 @@ async function startRun(
           exitCode: code,
         })
         return
+      }
+
+      // P0-3：非 AGY 引擎在云端可写模式下同样自动校验回传本地缓存改动至 Google Drive
+      if (cloudWorkspaceUri && preCloudSnapshot) {
+        try {
+          const syncRes = await cloudDriveEngine.syncLocalWorkspaceChangesToCloud(
+            cloudWorkspaceUri,
+            preCloudSnapshot,
+          )
+          if (syncRes.uploaded.length > 0 || syncRes.blocked.length > 0 || syncRes.failed.length > 0) {
+            const parts = []
+            if (syncRes.uploaded.length > 0) parts.push(`已回传 ${syncRes.uploaded.length} 个文件`)
+            if (syncRes.blocked.length > 0) parts.push(`拦截 ${syncRes.blocked.length} 个大/禁传文件`)
+            if (syncRes.failed.length > 0) parts.push(`失败 ${syncRes.failed.length} 个`)
+            onEvent({
+              requestId,
+              agentId,
+              type: 'step',
+              step: {
+                id: `cloud-sync-${Date.now()}`,
+                kind: 'tool',
+                title: `Google Drive 自动同步：${parts.join(' · ')}`,
+                detail: [
+                  ...syncRes.uploaded.map((u) => `✓ ${u.relPath}${u.conflictRenamed ? '（冲突已改名保留）' : ''}`),
+                  ...syncRes.blocked.map((b) => `⛔ ${b.relPath}（${b.reason}）`),
+                  ...syncRes.failed.map((f) => `✗ ${f.relPath}（${f.error}）`),
+                ].join('\n'),
+                status: syncRes.failed.length > 0 ? 'error' : 'done',
+              },
+            })
+          }
+        } catch {
+          // ignore non-fatal sync error
+        }
       }
 
       store.updateAgentHealth(agentId, {

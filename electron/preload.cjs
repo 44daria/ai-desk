@@ -18,6 +18,10 @@ contextBridge.exposeInMainWorld('aiDesk', {
   pickDraftsDir: (currentDir) => ipcRenderer.invoke('drafts:pickDir', currentDir),
   getCloudStatus: () => ipcRenderer.invoke('cloud:status'),
   updateCloudConfig: (patch) => ipcRenderer.invoke('cloud:updateConfig', patch),
+  updateCloudCredentials: (clientId, clientSecret) =>
+    ipcRenderer.invoke('cloud:updateCredentials', { clientId, clientSecret }),
+  getLogInfo: () => ipcRenderer.invoke('logs:getInfo'),
+  openLogFile: () => ipcRenderer.invoke('logs:openFile'),
   startCloudAuth: (remoteName) => ipcRenderer.invoke('cloud:startAuth', remoteName),
   cancelCloudAuth: () => ipcRenderer.invoke('cloud:cancelAuth'),
   listCloudFolders: (uri, refresh = false) =>
@@ -54,7 +58,10 @@ contextBridge.exposeInMainWorld('aiDesk', {
 
   // --- 2. 持久化存储（原子写入、零 Base64 膨胀、零遥测） ---
   loadThreads: () => ipcRenderer.invoke('store:loadThreads'),
-  saveThreads: (threads) => ipcRenderer.invoke('store:saveThreads', threads),
+  saveThreads: (threads, deletedIds = []) =>
+    ipcRenderer.invoke('store:saveThreads', { threads, deletedIds }),
+  loadProjects: () => ipcRenderer.invoke('store:loadProjects'),
+  saveProjects: (list) => ipcRenderer.invoke('store:saveProjects', list),
   loadPrompts: () => ipcRenderer.invoke('store:loadPrompts'),
   savePrompts: (prompts) => ipcRenderer.invoke('store:savePrompts', prompts),
 
@@ -70,7 +77,8 @@ contextBridge.exposeInMainWorld('aiDesk', {
   getDefaultWorkspace: () => ipcRenderer.invoke('workspace:default'),
   pickWorkspace: () => ipcRenderer.invoke('workspace:pick'),
   registerWorkspace: (cwd) => ipcRenderer.invoke('workspace:register', cwd),
-  listWorkspaceFiles: (cwd) => ipcRenderer.invoke('workspace:listFiles', cwd),
+  listWorkspaceFiles: (cwd, options) =>
+    ipcRenderer.invoke('workspace:listFiles', options ? { cwd, ...options } : cwd),
   readWorkspaceFile: (cwd, relPath) =>
     ipcRenderer.invoke('workspace:readFile', { cwd, relPath }),
   saveWorkspaceFile: (cwd, relPath, content) =>

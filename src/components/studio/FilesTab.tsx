@@ -15,6 +15,8 @@ import {
   Table2,
   Code2,
   X,
+  ArrowLeft,
+  ChevronRight,
 } from 'lucide-react'
 import type {
   AttachmentItem,
@@ -92,40 +94,69 @@ export function FilesTab({
   const [csvSort, setCsvSort] = useState<{ col: number; asc: boolean } | null>(null)
   const [mdRawMode, setMdRawMode] = useState(false)
   const isCloudWorkspace = /^gdrive:\/\//i.test(workspace || '')
-
-  const loadFiles = useCallback(async () => {
-    if (!workspace || !window.aiDesk) return
-    setLoading(true)
-    setListError(null)
-    try {
-      const list = await window.aiDesk.listWorkspaceFiles(workspace)
-      setEntries(list)
-    } catch (err) {
-      setEntries([])
-      setListError(err instanceof Error ? err.message : '加载目录失败')
-    } finally {
-      setLoading(false)
-    }
-  }, [workspace])
+  const [browseUri, setBrowseUri] = useState(workspace)
 
   useEffect(() => {
-    void loadFiles()
+    setBrowseUri(workspace)
+  }, [workspace])
+
+  const effectiveCwd = isCloudWorkspace ? browseUri || workspace : workspace
+
+  const loadFiles = useCallback(
+    async (forceRefresh = false) => {
+      if (!effectiveCwd || !window.aiDesk) return
+      setLoading(true)
+      setListError(null)
+      try {
+        const list = isCloudWorkspace
+          ? await window.aiDesk.listWorkspaceFiles(effectiveCwd, {
+              depth: 1,
+              refresh: forceRefresh,
+            })
+          : await window.aiDesk.listWorkspaceFiles(effectiveCwd)
+        setEntries(list)
+      } catch (err) {
+        setEntries([])
+        setListError(err instanceof Error ? err.message : '加载目录失败')
+      } finally {
+        setLoading(false)
+      }
+    },
+    [effectiveCwd, isCloudWorkspace],
+  )
+
+  useEffect(() => {
+    void loadFiles(false)
   }, [loadFiles, refreshSignal])
 
   const openFile = useCallback(
     async (relPath: string) => {
-      if (!workspace || !window.aiDesk) return
+      if (!effectiveCwd || !window.aiDesk) return
       setReadError(null)
       setCsvSort(null)
       try {
-        const data = await window.aiDesk.readWorkspaceFile(workspace, relPath)
+        const data = await window.aiDesk.readWorkspaceFile(effectiveCwd, relPath)
         setSelectedFile(data)
       } catch (err) {
         setReadError(err instanceof Error ? err.message : '读取文件失败')
       }
     },
-    [workspace],
+    [effectiveCwd],
   )
+
+  const cloudCrumbs = useMemo(() => {
+    if (!isCloudWorkspace) return []
+    return (effectiveCwd || '')
+      .replace(/^gdrive:\/\//i, '')
+      .split('/')
+      .filter(Boolean)
+  }, [isCloudWorkspace, effectiveCwd])
+
+  const parentCloudUri = useMemo(() => {
+    if (!isCloudWorkspace || cloudCrumbs.length === 0) return null
+    const parentParts = cloudCrumbs.slice(0, -1)
+    return parentParts.length ? `gdrive://${parentParts.join('/')}` : 'gdrive://'
+  }, [isCloudWorkspace, cloudCrumbs])
 
   // 从聊天区点击 PDF/音频/视频/文件附件时自动打开预览（工作区内外文件均无缝支持！）
   useEffect(() => {
@@ -228,8 +259,8 @@ export function FilesTab({
         </div>
         <button
           type="button"
-          onClick={() => void loadFiles()}
-          title="刷新文件列表"
+          onClick={() => void loadFiles(true)}
+          title="强制刷新文件列表"
           className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-200/70 dark:text-zinc-400 dark:hover:bg-zinc-800"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -239,10 +270,39 @@ export function FilesTab({
       {/* 上半：文件列表；下半：选中文件的多模态阅读器 */}
       <div className="flex min-h-0 flex-1 flex-col divide-y divide-stone-200/80 overflow-hidden dark:divide-zinc-800">
         {isCloudWorkspace && (
-          <div className="flex shrink-0 items-center justify-between bg-sky-50/80 px-3 py-1.5 text-[11px] text-sky-700 dark:bg-sky-500/10 dark:text-sky-300">
-            <span className="truncate font-medium">
-              ☁️ Google Drive 云端直连 · <code className="font-mono">{workspace}</code>
-            </span>
+          <div className="flex shrink-0 flex-wrap items-center gap-1 bg-sky-50/80 px-2.5 py-1.5 text-[11px] text-sky-700 dark:bg-sky-500/10 dark:text-sky-300">
+            {parentCloudUri && (
+              <button
+                type="button"
+                onClick={() => setBrowseUri(parentCloudUri)}
+                title="返回上一级云端目录"
+                className="rounded p-0.5 hover:bg-sky-100 dark:hover:bg-sky-500/20"
+              >
+                <ArrowLeft className="h-3 w-3" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBrowseUri('gdrive://')}
+              className="rounded px-1 font-medium hover:bg-sky-100 dark:hover:bg-sky-500/20"
+            >
+              ☁️ 我的云端硬盘
+            </button>
+            {cloudCrumbs.map((seg, idx) => {
+              const target = `gdrive://${cloudCrumbs.slice(0, idx + 1).join('/')}`
+              return (
+                <span key={target} className="inline-flex items-center gap-0.5">
+                  <ChevronRight className="h-3 w-3 opacity-60" />
+                  <button
+                    type="button"
+                    onClick={() => setBrowseUri(target)}
+                    className="max-w-28 truncate rounded px-1 font-medium hover:bg-sky-100 dark:hover:bg-sky-500/20"
+                  >
+                    {seg}
+                  </button>
+                </span>
+              )
+            })}
           </div>
         )}
         <div className={`${selectedFile ? 'h-48' : 'flex-1'} shrink-0 overflow-y-auto p-2`}>
@@ -267,19 +327,29 @@ export function FilesTab({
           ) : (
             <div className="space-y-0.5">
               {filtered.map((entry) => {
-                const depth = entry.relPath.split('/').length - 1
+                const depth = isCloudWorkspace ? 0 : entry.relPath.split('/').length - 1
                 const isSelected = selectedFile?.relPath === entry.relPath
+                const canClickDir = isCloudWorkspace && entry.isDir
                 return (
                   <button
-                    key={entry.relPath}
+                    key={entry.cloudUri || entry.relPath}
                     type="button"
-                    disabled={entry.isDir}
-                    onClick={() => void openFile(entry.relPath)}
+                    disabled={entry.isDir && !canClickDir}
+                    onClick={() => {
+                      if (canClickDir) {
+                        const nextUri =
+                          entry.cloudUri ||
+                          `${effectiveCwd.replace(/\/+$/, '')}/${entry.name}`
+                        setBrowseUri(nextUri)
+                      } else if (!entry.isDir) {
+                        void openFile(entry.relPath)
+                      }
+                    }}
                     style={{ paddingLeft: `${8 + (query ? 0 : depth * 12)}px` }}
                     className={`flex w-full items-center justify-between gap-2 rounded-lg py-1 pr-2 text-left text-xs transition ${
                       isSelected
                         ? 'bg-indigo-50/90 font-medium text-indigo-900 dark:bg-indigo-500/15 dark:text-indigo-200'
-                        : entry.isDir
+                        : entry.isDir && !canClickDir
                           ? 'cursor-default text-stone-500 dark:text-zinc-400'
                           : 'text-stone-700 hover:bg-stone-200/55 dark:text-zinc-300 dark:hover:bg-zinc-800/70'
                     }`}
@@ -290,11 +360,13 @@ export function FilesTab({
                         {query ? entry.relPath : entry.name}
                       </span>
                     </span>
-                    {!entry.isDir && (
+                    {canClickDir ? (
+                      <ChevronRight className="h-3 w-3 shrink-0 text-stone-400" />
+                    ) : !entry.isDir ? (
                       <span className="shrink-0 text-[10px] text-stone-400">
                         {formatSize(entry.size)}
                       </span>
-                    )}
+                    ) : null}
                   </button>
                 )
               })}

@@ -27,10 +27,31 @@ const localServer = require('./localServer.cjs')
 const workspaceEngine = require('./workspaceEngine.cjs')
 const checkpointEngine = require('./checkpointEngine.cjs')
 const cloudDriveEngine = require('./cloudDriveEngine.cjs')
+const runtimeLog = require('./runtimeLog.cjs')
 const {
   isPathSameOrInside,
   isSafeExistingLocalPath,
 } = require('./pathSafety.cjs')
+
+function normalizeRevealTarget(rawTarget) {
+  if (typeof rawTarget !== 'string') return ''
+  let target = rawTarget.trim().replace(/#L\d+(?:-L?\d+)?$/i, '')
+  if (/^file:\/\//i.test(target)) {
+    try {
+      const parsed = new URL(target)
+      target = decodeURIComponent(parsed.pathname || '')
+      if (process.platform === 'win32' && /^\/[A-Za-z]:/.test(target)) {
+        target = target.slice(1)
+      }
+      if (process.platform === 'win32') {
+        target = target.replace(/\//g, '\\')
+      }
+    } catch {
+      return ''
+    }
+  }
+  return target
+}
 
 const isDev = process.argv.includes('--dev')
 let mainWindow = null
@@ -224,6 +245,21 @@ ipcMain.handle('cloud:updateConfig', async (_e, patch) => {
   cloudDriveEngine.updateCloudConfig(patch || {})
   return cloudDriveEngine.getCloudStatus()
 })
+ipcMain.handle('cloud:updateCredentials', async (_e, { clientId, clientSecret }) =>
+  cloudDriveEngine.updateRcloneClientCredentials(clientId || '', clientSecret || ''),
+)
+ipcMain.handle('logs:getInfo', async () => runtimeLog.getLogInfo())
+ipcMain.handle('logs:openFile', async () => {
+  const logPath = runtimeLog.getLogFilePath()
+  if (!fs.existsSync(logPath)) {
+    runtimeLog.info('main', 'Initialized runtime log file')
+  }
+  if (fs.existsSync(logPath)) {
+    shell.showItemInFolder(logPath)
+    return { ok: true, path: logPath }
+  }
+  return { ok: false, path: logPath }
+})
 ipcMain.handle('cloud:startAuth', async (_e, remoteName) =>
   cloudDriveEngine.startCloudAuth(remoteName || ''),
 )
@@ -313,13 +349,38 @@ ipcMain.handle('store:loadThreads', async () => {
   }
   return threads
 })
-ipcMain.handle('store:saveThreads', async (_e, threads) =>
-  store.saveThreads(threads),
-)
+ipcMain.handle('store:saveThreads', async (_e, payload) => {
+  if (Array.isArray(payload)) {
+    return store.saveThreads(payload, [])
+  }
+  return store.saveThreads(
+    Array.isArray(payload?.threads) ? payload.threads : [],
+    Array.isArray(payload?.deletedIds) ? payload.deletedIds : [],
+  )
+})
 ipcMain.handle('store:loadPrompts', async () => store.loadPrompts())
 ipcMain.handle('store:savePrompts', async (_e, prompts) =>
   store.savePrompts(prompts),
 )
+ipcMain.handle('store:loadProjects', async () => {
+  const list = store.loadProjects()
+  for (const p of list) {
+    if (p?.path && !cloudDriveEngine.isCloudPath(p.path)) {
+      allowWorkspaceRoot(p.path)
+    }
+  }
+  return list
+})
+ipcMain.handle('store:saveProjects', async (_e, list) => {
+  if (Array.isArray(list)) {
+    for (const p of list) {
+      if (p?.path && !cloudDriveEngine.isCloudPath(p.path)) {
+        allowWorkspaceRoot(p.path)
+      }
+    }
+  }
+  return store.saveProjects(list)
+})
 
 // --- 3. 多模态附件 & 屏幕/应用窗口可视化截屏 IPC ---
 ipcMain.handle('attachments:saveDataUrl', async (_e, payload) =>
@@ -429,9 +490,16 @@ ipcMain.handle('workspace:pick', async () => {
   allowWorkspaceRoot(result.filePaths[0])
   return result.filePaths[0]
 })
-ipcMain.handle('workspace:listFiles', async (_e, cwd) => {
+ipcMain.handle('workspace:listFiles', async (_e, payload) => {
+  const cwd = typeof payload === 'string' ? payload : payload?.cwd || ''
+  const depth = typeof payload === 'object' && payload?.depth ? Number(payload.depth) : 2
+  const refresh = typeof payload === 'object' && Boolean(payload?.refresh)
   if (cloudDriveEngine.isCloudPath(cwd)) {
-    return cloudDriveEngine.listCloudFiles(cwd, { recursive: true, maxDepth: 2 })
+    return cloudDriveEngine.listCloudFiles(cwd, {
+      recursive: depth > 1,
+      maxDepth: depth > 1 ? Math.min(depth, 3) : 1,
+      forceRefresh: refresh,
+    })
   }
   allowWorkspaceRoot(cwd)
   return workspaceEngine.listWorkspaceFiles(cwd)
@@ -554,10 +622,11 @@ ipcMain.handle('export:markdown', async (_e, { suggestedName, content }) => {
   return { ok: true, path: result.filePath }
 })
 
-// 安全加固：目录用资源管理器打开，文件严格用 showItemInFolder 定位选中，绝不执行 .exe / .cmd！
+// 安全加固：目录用资源管理器打开，文件严格用 showItemInFolder 定位选中，绝不执行 .exe / .cmd！支持 file:/// URI + #L 行号锚点
 ipcMain.handle('shell:revealPath', async (_e, targetPath) => {
-  if (!isSafeExistingLocalPath(targetPath)) return false
-  const resolved = path.resolve(targetPath)
+  const normalized = normalizeRevealTarget(targetPath)
+  if (!isSafeExistingLocalPath(normalized)) return false
+  const resolved = path.resolve(normalized)
   const stat = fs.statSync(resolved)
   if (stat.isDirectory()) {
     await shell.openPath(resolved)
@@ -614,6 +683,14 @@ app.on('web-contents-created', (_event, contents) => {
 app.whenReady().then(async () => {
   const dataRoot = path.join(app.getPath('userData'), 'ai-desk-data')
   store.setDataRoot(dataRoot)
+  runtimeLog.setLogRoot(dataRoot)
+  runtimeLog.info('main', `Electron app ready (dataRoot=${dataRoot})`)
+  process.on('uncaughtException', (err) => {
+    runtimeLog.error('main', 'uncaughtException', err)
+  })
+  process.on('unhandledRejection', (reason) => {
+    runtimeLog.error('main', 'unhandledRejection', reason)
+  })
   allowWorkspaceRoot(path.resolve(__dirname, '..'))
   const defaultDrafts = draftsEngine.getDefaultDraftsDir()
   if (fs.existsSync(defaultDrafts)) {

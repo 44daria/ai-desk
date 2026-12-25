@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Clock,
   Cpu,
+  FileText,
   FolderOpen,
   Loader2,
   RefreshCw,
@@ -229,6 +230,16 @@ export function CliDoctorModal({
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void window.aiDesk?.openLogFile?.()}
+              title="在资源管理器中定位滚动运行日志 runtime.log"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200/90 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 shadow-2xs transition hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            >
+              <FileText className="h-3.5 w-3.5 text-stone-500" />
+              <span>运行日志</span>
+            </button>
+
             <button
               type="button"
               disabled={scanning}

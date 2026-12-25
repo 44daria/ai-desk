@@ -19,6 +19,7 @@ import type {
   AgentId,
   AgentModelsCatalog,
   AgentQuotaInfo,
+  AgySlashCommand,
   AttachmentItem,
   ExecutionMode,
   SkillItem,
@@ -52,6 +53,8 @@ export interface ComposerProps {
   workspaceFiles: WorkspaceFileEntry[]
   availableSkills?: SkillItem[]
   activeSkills?: SkillItem[]
+  agyCommands?: AgySlashCommand[]
+  isCloudWorkspace?: boolean
   onToggleSkill?: (skill: SkillItem) => void
   onOpenSkillsPanel?: () => void
   isRunning: boolean
@@ -103,6 +106,8 @@ export function Composer({
   workspaceFiles,
   availableSkills = [],
   activeSkills = [],
+  agyCommands = [],
+  isCloudWorkspace = false,
   onToggleSkill,
   onOpenSkillsPanel,
   isRunning,
@@ -159,6 +164,27 @@ export function Composer({
       hint: c.hint,
     }))
 
+    // P1-2：补齐 AGY 官方原生斜杠命令（/goal /plan /compact /schedule /boost /grill-me /learn /teamwork 等）
+    const matchedAgyCmds =
+      activeAgent === 'agy'
+        ? agyCommands
+            .filter(
+              (c) =>
+                !q ||
+                c.name.toLowerCase().includes(q) ||
+                (c.description || '').toLowerCase().includes(q),
+            )
+            .slice(0, 10)
+            .map((c) => ({
+              kind: 'agy_cmd' as const,
+              key: `agy-cmd-${c.name}`,
+              cmdName: c.name,
+              title: `/${c.name}`,
+              subtitle: 'AGY 官方命令',
+              hint: (c.description || '发送给 AGY 原生执行').slice(0, 44),
+            }))
+        : []
+
     const matchedSkills = availableSkills
       .filter(
         (s) =>
@@ -177,8 +203,8 @@ export function Composer({
         hint: s.description.slice(0, 44),
       }))
 
-    return [...builtin, ...matchedSkills]
-  }, [value, availableSkills])
+    return [...builtin, ...matchedAgyCmds, ...matchedSkills]
+  }, [value, availableSkills, agyCommands, activeAgent])
 
   const fileCandidates = useMemo(() => {
     if (mentionQuery === null) return []
@@ -211,6 +237,11 @@ export function Composer({
   }
 
   const runSlashItem = (item: (typeof slashCandidates)[number]) => {
+    if (item.kind === 'agy_cmd') {
+      onChange(`/${item.cmdName} `)
+      textareaRef.current?.focus()
+      return
+    }
     onChange('')
     if (item.kind === 'cmd') {
       onSlashCommand(item.cmdId)
@@ -384,7 +415,9 @@ export function Composer({
                       className={`shrink-0 font-mono font-semibold ${
                         item.kind === 'skill'
                           ? 'text-violet-600 dark:text-violet-400'
-                          : 'text-indigo-600 dark:text-indigo-400'
+                          : item.kind === 'agy_cmd'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-indigo-600 dark:text-indigo-400'
                       }`}
                     >
                       {item.title}
@@ -433,9 +466,11 @@ export function Composer({
         {/* 可写模式醒目安全提示带 */}
         {isWritable && (
           <div className="mb-1.5 flex items-center gap-1.5 px-2 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-            <ShieldAlert className="h-3.5 w-3.5" />
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
             <span>
-              当前处于「{execMode === 'edit' ? '受控可写' : '自动执行'}」模式 · 发送前将自动创建时光机保护快照，支持一键回滚
+              {isCloudWorkspace
+                ? `当前处于「${execMode === 'edit' ? '受控可写' : '自动执行'}」云端模式 · 本轮轻量改动将自动校验回传 Google Drive（大二进制已拦截）`
+                : `当前处于「${execMode === 'edit' ? '受控可写' : '自动执行'}」模式 · 发送前将自动创建时光机保护快照，支持一键回滚`}
             </span>
           </div>
         )}
@@ -475,7 +510,7 @@ export function Composer({
         <div
           className={`flex flex-col rounded-2xl border px-3.5 py-2.5 shadow-xs transition ${
             isWritable
-              ? 'border-amber-300/90 bg-amber-50/20 focus-within:border-amber-400 focus-within:bg-white dark:border-amber-500/40 dark:bg-zinc-900/90'
+              ? 'border-amber-300/90 bg-amber-50/20 focus-within:border-amber-400 focus-within:bg-white dark:border-amber-500/45 dark:bg-zinc-900/90 dark:focus-within:border-amber-400/75 dark:focus-within:bg-zinc-900'
               : 'border-stone-200/90 bg-[#FAF9F7] focus-within:border-stone-400 focus-within:bg-white dark:border-zinc-700/80 dark:bg-zinc-900/90 dark:focus-within:border-zinc-500 dark:focus-within:bg-zinc-900'
           }`}
         >

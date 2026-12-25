@@ -4,6 +4,8 @@ const path = require('path')
 const store = require('./store.cjs')
 const systemProxy = require('./systemProxy.cjs')
 const toolApproval = require('./toolApproval.cjs')
+const cloudDriveEngine = require('./cloudDriveEngine.cjs')
+const runtimeLog = require('./runtimeLog.cjs')
 
 const MAX_INLINE_BYTES = 18 * 1024 * 1024
 
@@ -479,6 +481,8 @@ class AgyAcpWorker {
       bin,
       prompt,
       cwd,
+      cloudWorkspaceUri = null,
+      fallbackContext = '',
       mode = 'safe',
       sessionId = null,
       attachments = [],
@@ -629,6 +633,40 @@ class AgyAcpWorker {
           return
         }
 
+        if (kind === 'available_commands_update' && Array.isArray(u.availableCommands)) {
+          onEvent({
+            requestId,
+            agentId: 'agy',
+            type: 'commands',
+            commands: u.availableCommands
+              .filter((c) => c && c.name)
+              .map((c) => ({
+                name: String(c.name).replace(/^\/+/, ''),
+                description: String(c.description || ''),
+              })),
+          })
+          return
+        }
+
+        if (kind === 'plan' && Array.isArray(u.entries)) {
+          onEvent({
+            requestId,
+            agentId: 'agy',
+            type: 'plan',
+            entries: u.entries.map((e) => ({
+              content: String(e.content || e.title || ''),
+              priority: e.priority ? String(e.priority) : undefined,
+              status:
+                e.status === 'completed' || e.status === 'done'
+                  ? 'completed'
+                  : e.status === 'in_progress'
+                    ? 'in_progress'
+                    : 'pending',
+            })),
+          })
+          return
+        }
+
         if (kind === 'usage_update') {
           const tu = u._meta?.antigravity?.turnUsage
           if (tu) {
@@ -730,10 +768,14 @@ class AgyAcpWorker {
         id: 'agy-acp-ready',
         kind: 'tool',
         title: sessionResumedFailed
-          ? `原 AGY 会话句柄已过期，已自动重建新会话（${acpModeId === 'default' ? '安全询问' : acpModeId === 'accept-edits' ? '受控可写' : '自动执行'}）`
+          ? `原 AGY 会话句柄已过期，已自动重建会话并注入近期上下文续接（${acpModeId === 'default' ? '安全询问' : acpModeId === 'accept-edits' ? '受控可写' : '自动执行'}）`
           : `已直连官方 AGY ACP 引擎（${acpModeId === 'default' ? '安全询问' : acpModeId === 'accept-edits' ? '受控可写' : '自动执行'}）`,
         status: 'done',
       })
+
+      if (sessionResumedFailed) {
+        runtimeLog.warn('agyAcp', `session/resume failed for ${sessionId}; recreated ${activeSessionId} with fallback context`)
+      }
 
       // 2. 设置模式（绝不擅自进入 /plan）
       try {
@@ -760,6 +802,7 @@ class AgyAcpWorker {
             : fallbackModelId
 
       if (effectiveModel) {
+        onEvent({ requestId, agentId: 'agy', type: 'model_used', model: effectiveModel })
         try {
           await this.sendRequest(
             'session/set_model',
@@ -795,17 +838,75 @@ class AgyAcpWorker {
         }
       }
 
-      // 4. 发送多模态 prompt（支持原生 base64 image/audio + 文本 + Skill）
+      // 4. 发送多模态 prompt（支持原生 base64 image/audio + 文本 + Skill + 重启续接上下文）
+      const effectivePrompt =
+        sessionResumedFailed && fallbackContext && String(fallbackContext).trim()
+          ? `[AI Desk 会话恢复上下文 — 原会话句柄重启后已失效，请自然承接以下近期对话]\n${String(fallbackContext).trim()}\n\n---\n\n[用户最新输入]\n${prompt}`
+          : prompt
+
       const promptBlocks = buildAcpPromptBlocks({
-        prompt,
+        prompt: effectivePrompt,
         skillsBundle,
         attachments,
       })
+
+      // P0-3：云端工作区模式下，运行前对本地缓存 _workspace 打快照
+      const cloudBeforeSnap =
+        cloudWorkspaceUri && cloudDriveEngine.isCloudPath(cloudWorkspaceUri)
+          ? cloudDriveEngine.snapshotLocalCacheWorkspace(workingDir)
+          : null
 
       const promptRes = await this.sendRequest('session/prompt', {
         sessionId: activeSessionId,
         prompt: promptBlocks,
       })
+
+      // P0-3：本轮结束后自动检测 _workspace 改动并受控回传 Google Drive（大文件/压缩包自动拦截）
+      if (cloudBeforeSnap && !run.cancelled) {
+        try {
+          const syncRes = await cloudDriveEngine.syncLocalWorkspaceChangesToCloud(
+            cloudWorkspaceUri,
+            workingDir,
+            cloudBeforeSnap,
+          )
+          if (syncRes.uploaded.length > 0) {
+            const detail = syncRes.uploaded
+              .map(
+                (u) =>
+                  `${u.cloudUri} (${(u.size / 1024).toFixed(1)} KB · SHA256:${(u.sha256 || '').slice(0, 10)}${u.conflictRenamed ? ' · 已防冲突改名' : ''})`,
+              )
+              .join('\n')
+            run.emitStep({
+              id: `cloud-sync-${Date.now()}`,
+              kind: 'tool',
+              title: `☁️ 已自动同步 ${syncRes.uploaded.length} 个文件回传 Google Drive`,
+              detail,
+              status: 'done',
+            })
+            runtimeLog.info('cloudSync', `Auto-uploaded ${syncRes.uploaded.length} files to ${cloudWorkspaceUri}`)
+          }
+          if (syncRes.blocked.length > 0) {
+            run.emitStep({
+              id: `cloud-block-${Date.now()}`,
+              kind: 'tool',
+              title: `🛡️ 已拦截 ${syncRes.blocked.length} 个大文件/二进制上云（保留本地）`,
+              detail: syncRes.blocked.map((b) => `${b.relPath}: ${b.reason}`).join('\n'),
+              status: 'error',
+            })
+          }
+          if (syncRes.failed.length > 0) {
+            run.emitStep({
+              id: `cloud-fail-${Date.now()}`,
+              kind: 'tool',
+              title: `⚠️ ${syncRes.failed.length} 个文件云端回传失败（已保留在本地缓存）`,
+              detail: syncRes.failed.map((f) => `${f.relPath}: ${f.error}`).join('\n'),
+              status: 'error',
+            })
+          }
+        } catch (syncErr) {
+          runtimeLog.error('cloudSync', syncErr instanceof Error ? syncErr.message : String(syncErr))
+        }
+      }
 
       if (promptRes?.usage) {
         onEvent({

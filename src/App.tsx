@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Upload } from 'lucide-react'
-import { Sidebar } from './components/Sidebar'
+import {
+  Sidebar,
+  getProjectDisplayName,
+  normalizeProjectKey,
+} from './components/Sidebar'
 import { TopBar } from './components/TopBar'
 import { ChatPane } from './components/ChatPane'
 import { Composer, type SlashCmdId } from './components/Composer'
@@ -30,12 +34,14 @@ import type {
   AgentId,
   AgentModelsCatalog,
   AgentQuotaInfo,
+  AgySlashCommand,
   ArtifactItem,
   AttachmentItem,
   ChatMessage,
   CustomAcpAgent,
   DrawerTab,
   ExecutionMode,
+  ProjectFolder,
   QuotaSnapshot,
   SkillItem,
   StreamEvent,
@@ -44,6 +50,31 @@ import type {
   WorkspaceFileEntry,
 } from './types'
 import { AGENTS, getAgentMeta, syncCustomAcpMetas } from './types'
+
+const DEFAULT_AGY_COMMANDS: AgySlashCommand[] = [
+  { name: 'goal', description: '长时目标自主推进模式（不轻易中断）' },
+  { name: 'plan', description: '先产出可执行分步计划，再按确认执行' },
+  { name: 'compact', description: '压缩当前长对话上下文释放窗口' },
+  { name: 'schedule', description: '设置定时提醒或周期巡检任务' },
+  { name: 'boost', description: '深度思考、多视角论证与严格验证' },
+  { name: 'grill-me', description: '交互式追问澄清方案与关键决策' },
+  { name: 'learn', description: '将刚解决的偏好/规范沉淀为长期规则' },
+  { name: 'teamwork', description: '复杂项目多智能体协同分工推进' },
+]
+
+function buildResumeFallbackContext(messages: ChatMessage[]): string | null {
+  const recent = messages
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
+    .slice(-6)
+  if (recent.length === 0) return null
+  return recent
+    .map((m) => {
+      const who = m.role === 'user' ? '用户' : getAgentMeta(m.agentId || 'agy').shortLabel
+      return `[${who}] ${m.content.trim().slice(0, 700)}`
+    })
+    .join('\n\n')
+    .slice(0, 4200)
+}
 
 type RequestTarget =
   | {
@@ -161,6 +192,8 @@ export default function App() {
   // 会话与 Arena 状态
   const [threads, setThreads] = useState<Thread[]>([])
   const [threadsLoaded, setThreadsLoaded] = useState(false)
+  const [projects, setProjects] = useState<ProjectFolder[]>([])
+  const [projectsLoaded, setProjectsLoaded] = useState(false)
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null)
   const [defaultWorkspace, setDefaultWorkspace] = useState('')
 
@@ -187,7 +220,9 @@ export default function App() {
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([])
   const [availableSkills, setAvailableSkills] = useState<SkillItem[]>([])
   const [activeSkills, setActiveSkills] = useState<SkillItem[]>([])
+  const [agyCommands, setAgyCommands] = useState<AgySlashCommand[]>(DEFAULT_AGY_COMMANDS)
   const [customAcpAgents, setCustomAcpAgents] = useState<CustomAcpAgent[]>([])
+  const deletedThreadIdsRef = useRef<Set<string>>(new Set())
   const [modelsCatalogs, setModelsCatalogs] = useState<
     Record<string, AgentModelsCatalog>
   >({})
@@ -235,6 +270,9 @@ export default function App() {
     attachments: AttachmentItem[]
   }>({ open: false, title: '', content: '', attachments: [] })
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
+  const [workspacePickerPurpose, setWorkspacePickerPurpose] = useState<
+    'switch' | 'add-project'
+  >('switch')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [captureOpen, setCaptureOpen] = useState(false)
   const [lightbox, setLightbox] = useState<{
@@ -343,15 +381,18 @@ export default function App() {
         setThreadsLoaded(true)
         return
       }
-      const [ws, savedThreads, healthList, savedAcps] = await Promise.all([
+      const [ws, savedThreads, savedProjects, healthList, savedAcps] = await Promise.all([
         window.aiDesk.getDefaultWorkspace(),
         window.aiDesk.loadThreads(),
+        window.aiDesk.loadProjects?.().catch(() => []) ?? Promise.resolve([]),
         window.aiDesk.checkAgents(),
         window.aiDesk.loadCustomAcpAgents(),
       ])
       if (!active) return
       handleAcpAgentsChanged(savedAcps)
       setDefaultWorkspace(ws || '')
+      setProjects(Array.isArray(savedProjects) ? savedProjects : [])
+      setProjectsLoaded(true)
       applyHealthList(healthList)
 
       if (savedThreads.length > 0) {
@@ -380,15 +421,53 @@ export default function App() {
     }
   }, [applyHealthList])
 
-  // 智能持久化：流式输出期间不高频落盘，仅在空闲时防抖写入（且 store.cjs 已剥离 Base64，零卡顿！）
+  // 智能持久化：流式输出期间不高频落盘，仅在空闲时防抖写入（附带显式删除清单，防止多端合并误复活）
   const hasAnyRunning = Object.keys(runningRequests).length > 0
   useEffect(() => {
     if (!threadsLoaded || !window.aiDesk || hasAnyRunning) return
     const timer = setTimeout(() => {
-      void window.aiDesk?.saveThreads(threads)
+      const deletedIds = Array.from(deletedThreadIdsRef.current)
+      void window.aiDesk?.saveThreads(threads, deletedIds).then((ok) => {
+        if (ok && deletedIds.length > 0) {
+          for (const id of deletedIds) deletedThreadIdsRef.current.delete(id)
+        }
+      })
     }, 600)
     return () => clearTimeout(timer)
   }, [threads, threadsLoaded, hasAnyRunning])
+
+  // 持久化 Codex 风格项目文件夹配置（projects.json）
+  useEffect(() => {
+    if (!projectsLoaded || !window.aiDesk?.saveProjects) return
+    const timer = setTimeout(() => {
+      void window.aiDesk?.saveProjects?.(projects)
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [projects, projectsLoaded])
+
+  const upsertProjectFolder = useCallback(
+    (rawPath: string, patch: Partial<ProjectFolder> = {}) => {
+      const key = normalizeProjectKey(rawPath)
+      setProjects((prev) => {
+        const idx = prev.findIndex((p) => normalizeProjectKey(p.path) === key)
+        if (idx >= 0) {
+          return prev.map((p, i) =>
+            i === idx ? { ...p, path: key, hidden: false, ...patch } : p,
+          )
+        }
+        return [
+          {
+            path: key,
+            addedAt: Date.now(),
+            hidden: false,
+            ...patch,
+          },
+          ...prev,
+        ]
+      })
+    },
+    [],
+  )
 
   const activeThread = useMemo(
     () => threads.find((t) => t.id === activeThreadId) || threads[0] || null,
@@ -419,10 +498,13 @@ export default function App() {
     void fetchModelsForAgent(activeAgentId, false)
   }, [activeAgentId, modelsCatalogs, fetchModelsForAgent])
 
-  // 刷新工作区文件树与本机全部 Skills 索引
+  // 刷新工作区文件树与本机全部 Skills 索引（本地工作区同步注册到静态资源白名单，修复 Web 模式图片/PDF 403）
   useEffect(() => {
     if (!currentWorkspace || !window.aiDesk) return
     let cancelled = false
+    if (!/^gdrive:\/\//i.test(currentWorkspace)) {
+      void window.aiDesk.registerWorkspace(currentWorkspace).catch(() => {})
+    }
     window.aiDesk
       .listWorkspaceFiles(currentWorkspace)
       .then((list) => {
@@ -515,10 +597,11 @@ export default function App() {
   }, [navHistory, navIndex, applyNavEntry])
 
   const handleNewThread = useCallback(
-    (agentId?: AgentId) => {
+    (agentId?: AgentId, overrideWorkspace?: string) => {
+      const targetWs = overrideWorkspace || defaultWorkspace || currentWorkspace
       const next = createFreshThread(
         agentId || activeThread?.agentId || 'agy',
-        defaultWorkspace || currentWorkspace,
+        targetWs,
       )
       setThreads((prev) => [next, ...prev])
       setActiveThreadId(next.id)
@@ -528,6 +611,140 @@ export default function App() {
       pushNavEntry({ view: 'chat', threadId: next.id })
     },
     [activeThread?.agentId, currentWorkspace, defaultWorkspace, pushNavEntry],
+  )
+
+  const handleNewThreadInProject = useCallback(
+    (projectPath: string) => {
+      upsertProjectFolder(projectPath)
+      handleNewThread(activeThread?.agentId || 'agy', projectPath)
+      showToast(`已在「${getProjectDisplayName(projectPath)}」新建对话`)
+    },
+    [activeThread?.agentId, handleNewThread, upsertProjectFolder, showToast],
+  )
+
+  const handleTogglePinProject = useCallback(
+    (projectPath: string) => {
+      const key = normalizeProjectKey(projectPath)
+      const existing = projects.find((p) => normalizeProjectKey(p.path) === key)
+      const nextPinned = !existing?.pinned
+      upsertProjectFolder(projectPath, { pinned: nextPinned })
+      showToast(nextPinned ? '已置顶项目到侧栏顶部' : '已取消项目置顶')
+    },
+    [projects, upsertProjectFolder, showToast],
+  )
+
+  const handleRenameProject = useCallback(
+    (projectPath: string, alias: string) => {
+      upsertProjectFolder(projectPath, { name: alias || undefined })
+      showToast(alias ? `已重命名项目显示名：${alias}` : '已恢复项目原目录名')
+    },
+    [upsertProjectFolder, showToast],
+  )
+
+  const handleMoveProjectSection = useCallback(
+    (projectPath: string, section: string) => {
+      upsertProjectFolder(projectPath, { section: section || undefined })
+      showToast(section ? `已移至分区「${section}」` : '已移回默认主列表')
+    },
+    [upsertProjectFolder, showToast],
+  )
+
+  const handleOpenProjectLocation = useCallback(
+    (projectPath: string) => {
+      if (/^gdrive:\/\//i.test(projectPath)) {
+        if (activeThread) {
+          setThreads((prev) =>
+            prev.map((th) =>
+              th.id === activeThread.id
+                ? { ...th, workspace: projectPath, updatedAt: Date.now() }
+                : th,
+            ),
+          )
+        }
+        setStudioTab('files')
+        setStudioOpen(true)
+        showToast(`已在右侧文件栏定位云端目录：${projectPath}`)
+      } else {
+        void window.aiDesk?.revealInExplorer(projectPath)
+      }
+    },
+    [activeThread, showToast],
+  )
+
+  const handleOpenProjectSettings = useCallback(
+    (projectPath: string) => {
+      if (
+        activeThread &&
+        normalizeProjectKey(activeThread.workspace) !== normalizeProjectKey(projectPath)
+      ) {
+        setThreads((prev) =>
+          prev.map((th) =>
+            th.id === activeThread.id
+              ? { ...th, workspace: projectPath, updatedAt: Date.now() }
+              : th,
+          ),
+        )
+      }
+      setStudioTab('plugins')
+      setStudioOpen(true)
+      showToast(`已打开「${getProjectDisplayName(projectPath)}」规则与插件面板`)
+    },
+    [activeThread, showToast],
+  )
+
+  const handleArchiveProjectThreads = useCallback(
+    (projectPath: string) => {
+      const key = normalizeProjectKey(projectPath)
+      let count = 0
+      setThreads((prev) =>
+        prev.map((th) => {
+          if (normalizeProjectKey(th.workspace) === key && !th.archived) {
+            count++
+            return { ...th, archived: true, updatedAt: Date.now() }
+          }
+          return th
+        }),
+      )
+      showToast(
+        count > 0
+          ? `已归档「${getProjectDisplayName(projectPath)}」下 ${count} 条聊天`
+          : '该项目下没有需要归档的聊天',
+      )
+    },
+    [showToast],
+  )
+
+  const handleRemoveProject = useCallback(
+    (projectPath: string) => {
+      const key = normalizeProjectKey(projectPath)
+      const matchedActive = threads.filter(
+        (th) => normalizeProjectKey(th.workspace) === key && !th.archived,
+      )
+      if (matchedActive.length > 0) {
+        setThreads((prev) =>
+          prev.map((th) =>
+            normalizeProjectKey(th.workspace) === key && !th.archived
+              ? { ...th, archived: true, updatedAt: Date.now() }
+              : th,
+          ),
+        )
+      }
+      setProjects((prev) => {
+        const exists = prev.some((p) => normalizeProjectKey(p.path) === key)
+        if (exists) {
+          return prev.map((p) =>
+            normalizeProjectKey(p.path) === key ? { ...p, hidden: true, pinned: false } : p,
+          )
+        }
+        return [...prev, { path: key, hidden: true, addedAt: Date.now() }]
+      })
+      showToast(
+        matchedActive.length > 0
+          ? `已从侧栏移除项目，原 ${matchedActive.length} 条聊天已自动移入「归档」（真实文件未删除）`
+          : '已从侧栏移除项目文件夹（真实目录与文件未受影响）',
+      )
+    },
+    [threads, showToast],
   )
 
   const openSaveDraftForCurrent = useCallback(() => {
@@ -637,6 +854,11 @@ export default function App() {
         return
       }
 
+      if (event.type === 'commands' && Array.isArray(event.commands) && event.commands.length > 0) {
+        setAgyCommands(event.commands)
+        return
+      }
+
       const target = requestTargetsRef.current[event.requestId]
       if (!target) return
 
@@ -676,6 +898,12 @@ export default function App() {
                     ? existing.map((s, i) => (i === idx ? { ...s, ...event.step! } : s))
                     : [...existing, event.step]
                 return { ...m, steps: nextSteps }
+              }
+              if (event.type === 'plan' && Array.isArray(event.plan)) {
+                return { ...m, plan: event.plan }
+              }
+              if (event.type === 'model_used' && event.model) {
+                return { ...m, model: event.model }
               }
               if (event.type === 'usage' && event.usage) {
                 return { ...m, usage: event.usage }
@@ -986,9 +1214,10 @@ export default function App() {
     const targetAgent = options?.overrideAgentId || activeThread.agentId
     const effectiveMode = options?.overrideMode || activeThread.mode
     const cwd = activeThread.workspace || defaultWorkspace
+    const isCloudWs = /^gdrive:\/\//i.test(cwd)
 
     let preCheckpointId: string | undefined
-    if (effectiveMode !== 'safe' && cwd) {
+    if (effectiveMode !== 'safe' && cwd && !isCloudWs) {
       try {
         const turnNum = Math.floor(activeThread.messages.length / 2) + 1
         const cp = await window.aiDesk.createCheckpoint(
@@ -1011,6 +1240,16 @@ export default function App() {
       }
     }
 
+    const savedPref = preferredModels[targetAgent]
+    const useModel =
+      targetAgent === activeThread.agentId
+        ? activeThread.model ?? savedPref?.model ?? null
+        : savedPref?.model ?? null
+    const useEffort =
+      targetAgent === activeThread.agentId
+        ? activeThread.effort ?? savedPref?.effort ?? null
+        : savedPref?.effort ?? null
+
     const requestId = makeId('req')
     const userMsg: ChatMessage = {
       id: makeId('u'),
@@ -1023,6 +1262,7 @@ export default function App() {
       id: makeId('a'),
       role: 'assistant',
       agentId: targetAgent,
+      model: useModel,
       content: '',
       steps: [],
       status: 'streaming',
@@ -1037,6 +1277,9 @@ export default function App() {
     const existingSessionId = options?.forceFreshSession
       ? null
       : activeThread.sessionIds[targetAgent] || null
+    const resumeFallbackContext = existingSessionId
+      ? buildResumeFallbackContext(activeThread.messages)
+      : null
 
     const target: RequestTarget = {
       kind: 'thread',
@@ -1076,16 +1319,6 @@ export default function App() {
       }),
     )
 
-    const savedPref = preferredModels[targetAgent]
-    const useModel =
-      targetAgent === activeThread.agentId
-        ? activeThread.model ?? savedPref?.model ?? null
-        : savedPref?.model ?? null
-    const useEffort =
-      targetAgent === activeThread.agentId
-        ? activeThread.effort ?? savedPref?.effort ?? null
-        : savedPref?.effort ?? null
-
     const res = await window.aiDesk.runPrompt({
       requestId,
       agentId: targetAgent,
@@ -1093,6 +1326,7 @@ export default function App() {
       cwd,
       mode: effectiveMode,
       sessionId: existingSessionId,
+      fallbackContext: resumeFallbackContext,
       attachments: msgAttachments,
       model: useModel,
       effort: useEffort,
@@ -1777,6 +2011,7 @@ export default function App() {
         await handleStopRequestById(reqId)
       }
     }
+    deletedThreadIdsRef.current.add(threadId)
     setThreads((prev) => {
       const next = prev.filter((t) => t.id !== threadId)
       if (next.length === 0) {
@@ -1871,11 +2106,23 @@ export default function App() {
   }
 
   const handlePickWorkspace = () => {
+    setWorkspacePickerPurpose('switch')
+    setWorkspacePickerOpen(true)
+  }
+
+  const handleAddProject = () => {
+    setWorkspacePickerPurpose('add-project')
     setWorkspacePickerOpen(true)
   }
 
   const handleApplyWorkspace = (chosen: string, setAsDefault = false) => {
     if (!chosen) return
+    upsertProjectFolder(chosen)
+    if (workspacePickerPurpose === 'add-project') {
+      if (setAsDefault) setDefaultWorkspace(chosen)
+      showToast(`已添加项目文件夹：${getProjectDisplayName(chosen)}`)
+      return
+    }
     if (setAsDefault) {
       setDefaultWorkspace(chosen)
     }
@@ -2217,6 +2464,8 @@ export default function App() {
         {sidebarOpen && (
           <Sidebar
             threads={threads}
+            projects={projects}
+            defaultWorkspace={defaultWorkspace}
             activeThreadId={activeThread?.id || null}
             activeView={arenaMode ? 'arena' : 'chat'}
             runningThreadIds={runningThreadIds}
@@ -2233,6 +2482,15 @@ export default function App() {
               pushNavEntry({ view: 'chat', threadId: id })
             }}
             onNewThread={handleNewThread}
+            onAddProject={handleAddProject}
+            onNewThreadInProject={handleNewThreadInProject}
+            onTogglePinProject={handleTogglePinProject}
+            onRenameProject={handleRenameProject}
+            onMoveProjectSection={handleMoveProjectSection}
+            onOpenProjectLocation={handleOpenProjectLocation}
+            onOpenProjectSettings={handleOpenProjectSettings}
+            onArchiveProjectThreads={handleArchiveProjectThreads}
+            onRemoveProject={handleRemoveProject}
             onEnterArena={() => {
               setArenaMode(true)
               pushNavEntry({ view: 'arena' })
@@ -2267,14 +2525,30 @@ export default function App() {
               setThreads((prev) =>
                 prev.map((t) =>
                   t.id === id
-                    ? { ...t, status: t.status === 'done' ? 'active' : 'done' }
+                    ? { ...t, status: t.status === 'done' ? 'active' : 'done', updatedAt: Date.now() }
                     : t,
+                ),
+              )
+            }
+            onToggleArchive={(id) =>
+              setThreads((prev) =>
+                prev.map((t) =>
+                  t.id === id ? { ...t, archived: !t.archived, updatedAt: Date.now() } : t,
+                ),
+              )
+            }
+            onUpdateTags={(id, tags) =>
+              setThreads((prev) =>
+                prev.map((t) =>
+                  t.id === id ? { ...t, tags, updatedAt: Date.now() } : t,
                 ),
               )
             }
             onRenameThread={(id, nextTitle) =>
               setThreads((prev) =>
-                prev.map((t) => (t.id === id ? { ...t, title: nextTitle } : t)),
+                prev.map((t) =>
+                  t.id === id ? { ...t, title: nextTitle, updatedAt: Date.now() } : t,
+                ),
               )
             }
             onDeleteThread={(id) => void handleDeleteThread(id)}
@@ -2439,6 +2713,8 @@ export default function App() {
             workspaceFiles={workspaceFiles}
             availableSkills={availableSkills}
             activeSkills={activeSkills}
+            agyCommands={agyCommands}
+            isCloudWorkspace={/^gdrive:\/\//i.test(currentWorkspace)}
             onToggleSkill={handleToggleActiveSkill}
             onOpenSkillsPanel={() => {
               setStudioTab('plugins')
@@ -2672,12 +2948,13 @@ export default function App() {
               : `已保存到本地草稿：${savedPath}`,
           )
         }}
-        onOpenCloudSetup={() => setWorkspacePickerOpen(true)}
+        onOpenCloudSetup={() => handlePickWorkspace()}
       />
 
       <WorkspacePickerModal
         open={workspacePickerOpen}
         currentWorkspace={currentWorkspace}
+        purpose={workspacePickerPurpose}
         onClose={() => setWorkspacePickerOpen(false)}
         onSelectWorkspace={handleApplyWorkspace}
       />

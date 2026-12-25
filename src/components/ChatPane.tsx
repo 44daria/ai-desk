@@ -35,6 +35,7 @@ import type {
   ArtifactItem,
   AttachmentItem,
   ChatMessage,
+  PlanEntry,
 } from '../types'
 import { AGENTS, getAgentMeta } from '../types'
 import { MarkdownRenderer } from './MarkdownRenderer'
@@ -72,6 +73,47 @@ const STARTER_PROMPTS = [
   '帮我设计一个清爽 Apple 风格的交互式 HTML 番茄钟小组件（直接给我完整 HTML）',
   '把下面概念用大白话 + LaTeX 公式讲明白：注意力机制 $Attention(Q,K,V)$',
 ]
+
+function PlanChecklistCard({ plan }: { plan: PlanEntry[] }) {
+  if (!plan.length) return null
+  const doneCount = plan.filter((p) => p.status === 'completed').length
+  return (
+    <div className="mb-2.5 overflow-hidden rounded-xl border border-indigo-200/80 bg-indigo-50/45 px-3 py-2 dark:border-indigo-500/30 dark:bg-indigo-950/20">
+      <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-indigo-800 dark:text-indigo-200">
+        <span className="inline-flex items-center gap-1.5">
+          <CheckCircle2 className="h-3.5 w-3.5 text-indigo-500" />
+          实时执行计划清单
+        </span>
+        <span className="font-mono text-[10.5px] opacity-80">
+          {doneCount} / {plan.length}
+        </span>
+      </div>
+      <ul className="space-y-1 text-xs">
+        {plan.map((item, idx) => {
+          const isDone = item.status === 'completed'
+          const isRunning = item.status === 'in_progress'
+          return (
+            <li
+              key={`${idx}-${item.content.slice(0, 20)}`}
+              className="flex items-start gap-2 text-stone-700 dark:text-zinc-200"
+            >
+              {isDone ? (
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+              ) : isRunning ? (
+                <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-indigo-500" />
+              ) : (
+                <span className="mt-1 h-2.5 w-2.5 shrink-0 rounded-full border border-stone-400/80 dark:border-zinc-500" />
+              )}
+              <span className={isDone ? 'line-through opacity-65' : ''}>
+                {item.content}
+              </span>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
 
 function StepsAccordion({ steps }: { steps: ActivityStep[] }) {
   const [expanded, setExpanded] = useState(false)
@@ -564,11 +606,19 @@ export function ChatPane({
                     className="group flex flex-col gap-1.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className={`h-2 w-2 rounded-full ${msgAgent.dotClass}`} />
                         <span className="text-xs font-semibold text-stone-800 dark:text-zinc-200">
                           {msgAgent.name}
                         </span>
+                        {msg.model && (
+                          <span
+                            title={`本轮实际调用模型：${msg.model}`}
+                            className="rounded-md border border-stone-200/80 bg-stone-50 px-1.5 py-0.2 font-mono text-[10px] font-medium text-stone-500 dark:border-zinc-700/80 dark:bg-zinc-900 dark:text-zinc-400"
+                          >
+                            {msg.model}
+                          </span>
+                        )}
                         {msg.status === 'streaming' && (
                           <span className="text-[11px] text-indigo-500">流式生成中…</span>
                         )}
@@ -701,6 +751,10 @@ export function ChatPane({
                     </div>
 
                     <div className="min-w-0 pl-4">
+                      {msg.plan && msg.plan.length > 0 && (
+                        <PlanChecklistCard plan={msg.plan} />
+                      )}
+
                       {msg.steps && msg.steps.length > 0 && (
                         <StepsAccordion steps={msg.steps} />
                       )}

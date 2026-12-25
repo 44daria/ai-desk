@@ -98,6 +98,24 @@ export interface ActivityStep {
   status: 'running' | 'done' | 'error'
 }
 
+export interface AgySlashCommand {
+  name: string
+  description?: string
+}
+
+export interface PlanEntry {
+  content: string
+  status: 'pending' | 'in_progress' | 'completed' | string
+  priority?: string
+}
+
+export interface RuntimeLogInfo {
+  path: string
+  exists: boolean
+  sizeBytes: number
+  recentLines: string[]
+}
+
 export interface TokenUsage {
   inputTokens: number
   outputTokens: number
@@ -172,9 +190,11 @@ export interface ChatMessage {
   id: string
   role: 'user' | 'assistant' | 'system_handoff'
   agentId?: AgentId
+  model?: string | null
   content: string
   attachments?: AttachmentItem[]
   steps?: ActivityStep[]
+  plan?: PlanEntry[]
   approvals?: ToolApprovalRequest[]
   status?: 'streaming' | 'done' | 'error' | 'stopped'
   errorText?: string
@@ -244,11 +264,22 @@ export interface Thread {
   status: ThreadStatus
   pinned: boolean
   starred: boolean
+  archived?: boolean
+  tags?: string[]
   sessionIds: Partial<Record<AgentId, string>>
   messages: ChatMessage[]
   totalUsage: TokenUsage
   createdAt: number
   updatedAt: number
+}
+
+export interface ProjectFolder {
+  path: string
+  name?: string
+  pinned?: boolean
+  section?: string
+  hidden?: boolean
+  addedAt: number
 }
 
 export interface PromptTemplate {
@@ -371,10 +402,16 @@ export interface StreamEvent {
     | 'rate_limit'
     | 'approval_request'
     | 'approval_resolved'
+    | 'commands'
+    | 'plan'
+    | 'model_used'
     | 'done'
     | 'error'
   text?: string
   step?: ActivityStep
+  commands?: AgySlashCommand[]
+  plan?: PlanEntry[]
+  model?: string | null
   approval?: ToolApprovalRequest
   approvalId?: string
   decision?: 'approve' | 'approve_session' | 'deny'
@@ -432,6 +469,7 @@ export interface CloudDriveStatus {
   defaultDraftsCloudDir: string
   mirrorDraftsToLocal: boolean
   localMirrorDir: string
+  hasCustomClientId?: boolean
   proxyStatus: string
   authState: 'idle' | 'authorizing' | 'connected' | 'error'
   authUrl: string | null
@@ -469,6 +507,7 @@ export interface SaveLocalDraftResult {
   dirPath?: string
   localMirrorPath?: string | null
   sha256?: string
+  mirrorSha256Match?: boolean | null
   bytes: number
   copiedImagesCount?: number
   copiedImages?: number
@@ -505,6 +544,12 @@ export interface AiDeskBridge {
     defaultDraftsCloudDir?: string
     mirrorDraftsToLocal?: boolean
   }) => Promise<CloudDriveStatus>
+  updateCloudCredentials?: (
+    clientId: string,
+    clientSecret: string,
+  ) => Promise<{ ok: boolean; hasCustomClientId?: boolean; error?: string }>
+  getLogInfo?: () => Promise<RuntimeLogInfo>
+  openLogFile?: () => Promise<{ ok: boolean; path?: string }>
   startCloudAuth?: (remoteName?: string) => Promise<{
     ok: boolean
     state?: string
@@ -543,6 +588,7 @@ export interface AiDeskBridge {
     cwd: string
     mode: ExecutionMode
     sessionId?: string | null
+    fallbackContext?: string | null
     attachments?: AttachmentItem[]
     model?: string | null
     effort?: string | null
@@ -594,7 +640,9 @@ export interface AiDeskBridge {
   onStreamEvent: (callback: (event: StreamEvent) => void) => () => void
 
   loadThreads: () => Promise<Thread[]>
-  saveThreads: (threads: Thread[]) => Promise<boolean>
+  saveThreads: (threads: Thread[], deletedIds?: string[]) => Promise<boolean>
+  loadProjects?: () => Promise<ProjectFolder[]>
+  saveProjects?: (projects: ProjectFolder[]) => Promise<boolean>
   loadPrompts: () => Promise<PromptTemplate[]>
   savePrompts: (prompts: PromptTemplate[]) => Promise<boolean>
 
@@ -611,7 +659,10 @@ export interface AiDeskBridge {
   getDefaultWorkspace: () => Promise<string>
   pickWorkspace: () => Promise<string | null>
   registerWorkspace: (cwd: string) => Promise<boolean>
-  listWorkspaceFiles: (cwd: string) => Promise<WorkspaceFileEntry[]>
+  listWorkspaceFiles: (
+    cwd: string,
+    options?: { depth?: number; refresh?: boolean },
+  ) => Promise<WorkspaceFileEntry[]>
   readWorkspaceFile: (cwd: string, relPath: string) => Promise<WorkspaceFileContent>
   saveWorkspaceFile: (
     cwd: string,

@@ -249,16 +249,28 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   const components = useMemo<Components>(
     () => ({
       a({ href, children }) {
+        const isFileLink = Boolean(href && /^file:\/\//i.test(href))
+        const decodedFileTitle = isFileLink && href
+          ? `点击在系统资源管理器定位：${decodeURIComponent(href.replace(/^file:\/\/\/?/i, ''))}`
+          : href
         return (
           <a
             href={href}
             onClick={(e) => {
               e.preventDefault()
-              if (href && /^https?:\/\//i.test(href)) {
+              if (!href) return
+              if (/^https?:\/\//i.test(href)) {
                 void window.aiDesk?.openExternalUrl(href)
+              } else if (/^file:\/\//i.test(href)) {
+                void window.aiDesk?.revealInExplorer(href)
               }
             }}
-            title={href}
+            title={decodedFileTitle}
+            className={
+              isFileLink
+                ? 'cursor-pointer font-mono text-[12.5px] text-sky-700 underline decoration-sky-400/60 underline-offset-2 hover:text-sky-600 dark:text-sky-300 dark:hover:text-sky-200'
+                : undefined
+            }
           >
             {children}
           </a>

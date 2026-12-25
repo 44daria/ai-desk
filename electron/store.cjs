@@ -292,25 +292,47 @@ function loadThreads() {
   return hydrateThreadsFromDisk(readJsonSafe(getThreadsPath(), []))
 }
 
-function saveThreads(threads) {
+function saveThreads(threads, deletedIds = []) {
   const threadsFile = getThreadsPath()
   const sanitized = sanitizeThreadsForDisk(threads)
-  // 防误清空保护 + 自动滚动备份，避免多端并发或异常重启把已有会话覆盖成空数组
+  const deletedSet = new Set(Array.isArray(deletedIds) ? deletedIds : [])
+  let merged = sanitized
+
+  // P1-7：多端并发保护 + 自动滚动备份
+  // 若磁盘上存在另一端刚写入/更新的新会话且未在本次 deletedIds 中，则按 updatedAt 安全合并绝不误抹！
   try {
     if (fs.existsSync(threadsFile)) {
       const existing = readJsonSafe(threadsFile, [])
       if (Array.isArray(existing) && existing.length > 0) {
-        if (sanitized.length === 0) {
-          writeJsonAtomic(path.join(getDataRoot(), 'threads.backup.json'), existing)
-        } else if (existing.length > sanitized.length) {
+        if (sanitized.length === 0 || existing.length > sanitized.length) {
           writeJsonAtomic(path.join(getDataRoot(), 'threads.backup.json'), existing)
         }
+        const incomingById = new Map(sanitized.map((t) => [t.id, t]))
+        const extras = []
+        for (const oldTh of existing) {
+          if (!oldTh?.id || deletedSet.has(oldTh.id)) continue
+          const inc = incomingById.get(oldTh.id)
+          if (!inc) {
+            // 仅在外部会话是最近 30 秒内新写入/更新时做并发保底，避免复活用户主动删除的老会话
+            if ((oldTh.updatedAt || 0) > Date.now() - 30000) {
+              extras.push(oldTh)
+            }
+          } else if (
+            (oldTh.updatedAt || 0) > (inc.updatedAt || 0) + 2000 &&
+            (oldTh.messages?.length || 0) > (inc.messages?.length || 0)
+          ) {
+            incomingById.set(oldTh.id, oldTh)
+          }
+        }
+        merged = [...extras, ...Array.from(incomingById.values())].sort(
+          (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
+        )
       }
     }
   } catch {
-    // ignore backup failure
+    // ignore merge/backup error
   }
-  writeJsonAtomic(threadsFile, sanitized)
+  writeJsonAtomic(threadsFile, merged)
   return true
 }
 
@@ -369,6 +391,21 @@ function loadCustomAcpAgents() {
 
 function saveCustomAcpAgents(list) {
   writeJsonAtomic(getCustomAcpPath(), Array.isArray(list) ? list : [])
+  return true
+}
+
+// --- 4b. Codex 风格项目文件夹持久化（同时支持 gdrive:// 云端目录与本地目录） ---
+function getProjectsPath() {
+  return path.join(getDataRoot(), 'projects.json')
+}
+
+function loadProjects() {
+  const list = readJsonSafe(getProjectsPath(), [])
+  return Array.isArray(list) ? list : []
+}
+
+function saveProjects(list) {
+  writeJsonAtomic(getProjectsPath(), Array.isArray(list) ? list : [])
   return true
 }
 
@@ -447,6 +484,8 @@ module.exports = {
   saveCloudConfig,
   loadThreads,
   saveThreads,
+  loadProjects,
+  saveProjects,
   loadPrompts,
   savePrompts,
   loadHealthMap,

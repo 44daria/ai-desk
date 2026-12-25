@@ -2,6 +2,7 @@ const http = require('http')
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
+const crypto = require('crypto')
 const { spawn } = require('child_process')
 const { hydrateMacLoginEnv } = require('./macEnv.cjs')
 hydrateMacLoginEnv()
@@ -16,18 +17,83 @@ const screenCapture = require('./screenCapture.cjs')
 const workspaceEngine = require('./workspaceEngine.cjs')
 const checkpointEngine = require('./checkpointEngine.cjs')
 const cloudDriveEngine = require('./cloudDriveEngine.cjs')
+const runtimeLog = require('./runtimeLog.cjs')
 const { isPathSameOrInside, isSafeExistingLocalPath } = require('./pathSafety.cjs')
 
 const pkgVersion = (() => {
   try {
-    return require('../package.json').version || '0.3.0'
+    return require('../package.json').version || '0.3.1'
   } catch {
-    return '0.3.0'
+    return '0.3.1'
   }
 })()
 const DEFAULT_HOST = '127.0.0.1'
 const DEFAULT_PORT = Number(process.env.AI_DESK_PORT || 3845)
 const MAX_BODY_BYTES = 36 * 1024 * 1024 // 支持多张高分辨率动漫原图 base64 上传
+// P0-6：每次启动随机生成会话鉴权令牌，防止本机恶意网页跨站调用执行/写接口
+const SERVER_AUTH_TOKEN = crypto.randomBytes(24).toString('hex')
+const allowedWorkspaceRoots = new Set()
+
+function allowWorkspaceRoot(dirPath) {
+  if (!dirPath || typeof dirPath !== 'string' || cloudDriveEngine.isCloudPath(dirPath)) return
+  try {
+    const resolved = path.resolve(dirPath)
+    if (fs.existsSync(resolved)) {
+      const stat = fs.statSync(resolved)
+      allowedWorkspaceRoots.add(stat.isDirectory() ? resolved : path.dirname(resolved))
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function seedAllowedWorkspaceRoots() {
+  allowWorkspaceRoot(path.resolve(__dirname, '..'))
+  allowWorkspaceRoot(draftsEngine.getDefaultDraftsDir())
+  try {
+    for (const th of store.loadThreads()) {
+      if (th?.workspace) allowWorkspaceRoot(th.workspace)
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function isAuthorizedRequest(req) {
+  const token = String(req.headers['x-aidesk-token'] || '')
+  if (!token || token.length !== SERVER_AUTH_TOKEN.length) return false
+  try {
+    return crypto.timingSafeEqual(
+      Buffer.from(token, 'utf8'),
+      Buffer.from(SERVER_AUTH_TOKEN, 'utf8'),
+    )
+  } catch {
+    return false
+  }
+}
+
+function normalizeRevealTarget(rawTarget) {
+  if (typeof rawTarget !== 'string') return ''
+  let target = rawTarget.trim()
+  if (!target) return ''
+  // 剥离行号锚点（如 #L12-L34）
+  target = target.replace(/#L\d+(?:-L?\d+)?$/i, '')
+  if (/^file:\/\//i.test(target)) {
+    try {
+      const parsed = new URL(target)
+      target = decodeURIComponent(parsed.pathname || '')
+      if (process.platform === 'win32' && /^\/[A-Za-z]:/.test(target)) {
+        target = target.slice(1)
+      }
+      if (process.platform === 'win32') {
+        target = target.replace(/\//g, '\\')
+      }
+    } catch {
+      return ''
+    }
+  }
+  return target
+}
 
 const MIME_MAP = {
   '.html': 'text/html; charset=utf-8',
@@ -71,15 +137,14 @@ function broadcastSseEvent(payload) {
 function setCorsHeaders(req, res) {
   const origin = req.headers.origin || ''
   if (
-    !origin ||
-    origin.startsWith('http://127.0.0.1') ||
-    origin.startsWith('http://localhost') ||
-    origin === 'null'
+    /^http:\/\/127\.0\.0\.1(?::\d+)?$/i.test(origin) ||
+    /^http:\/\/localhost(?::\d+)?$/i.test(origin)
   ) {
-    res.setHeader('Access-Control-Allow-Origin', origin || '*')
+    res.setHeader('Access-Control-Allow-Origin', origin)
+    res.setHeader('Vary', 'Origin')
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-AiDesk-Token')
 }
 
 function sendJson(res, status, data) {
@@ -140,8 +205,9 @@ function getDistDir() {
 }
 
 function revealInOsExplorer(targetPath) {
-  if (!isSafeExistingLocalPath(targetPath)) return false
-  const resolved = path.resolve(targetPath)
+  const normalized = normalizeRevealTarget(targetPath)
+  if (!isSafeExistingLocalPath(normalized)) return false
+  const resolved = path.resolve(normalized)
   const stat = fs.statSync(resolved)
   if (process.platform === 'win32') {
     if (stat.isDirectory()) {
@@ -183,7 +249,7 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     return true
   }
 
-  // 1. 健康检查（绝不暴露 GEMINI_API_KEY 原文）
+  // 1. 健康检查（公开，绝不暴露 GEMINI_API_KEY 或 SERVER_AUTH_TOKEN）
   if (pathname === '/api/health' && method === 'GET') {
     const draftsCfg = draftsEngine.getDraftsConfig()
     sendJson(res, 200, {
@@ -195,7 +261,24 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
       geminiApiConfigured: geminiApi.hasGeminiApiKey(),
       defaultDraftsDir: draftsCfg.defaultDir,
       draftsDirExists: draftsCfg.exists,
+      authProtected: true,
       timestamp: Date.now(),
+    })
+    return true
+  }
+
+  // P0-6 安全鉴权网关：所有 POST 写/执行接口与敏感读取接口均要求校验 X-AiDesk-Token
+  const requiresAuth =
+    pathname.startsWith('/api/') &&
+    (method !== 'GET' ||
+      pathname === '/api/threads' ||
+      pathname === '/api/projects' ||
+      pathname === '/api/logs/info')
+  if (requiresAuth && !isAuthorizedRequest(req)) {
+    runtimeLog.warn('localServer', `Rejected unauthorized request: ${method} ${pathname}`)
+    sendJson(res, 401, {
+      ok: false,
+      error: '未授权请求：缺少或无效的 X-AiDesk-Token 会话令牌',
     })
     return true
   }
@@ -312,6 +395,33 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     return true
   }
 
+  if (pathname === '/api/cloud/credentials' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(
+      res,
+      200,
+      await cloudDriveEngine.updateRcloneClientCredentials(
+        body.clientId || '',
+        body.clientSecret || '',
+      ),
+    )
+    return true
+  }
+
+  if (pathname === '/api/logs/info' && method === 'GET') {
+    sendJson(res, 200, runtimeLog.getLogInfo())
+    return true
+  }
+
+  if (pathname === '/api/logs/open' && method === 'POST') {
+    const logPath = runtimeLog.getLogFilePath()
+    if (!fs.existsSync(logPath)) {
+      runtimeLog.info('localServer', 'Initialized runtime log file')
+    }
+    sendJson(res, 200, { ok: revealInOsExplorer(logPath), path: logPath })
+    return true
+  }
+
   if (pathname === '/api/cloud/auth/start' && method === 'POST') {
     const body = await readJsonBody(req)
     sendJson(res, 200, await cloudDriveEngine.startCloudAuth(body.remoteName || ''))
@@ -404,6 +514,7 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
 
   if (pathname === '/api/agent/run' && method === 'POST') {
     const body = await readJsonBody(req)
+    if (body.cwd) allowWorkspaceRoot(body.cwd)
     const result = await cliRunner.startRun(body, (ev) => {
       broadcastSseEvent(ev)
     })
@@ -499,7 +610,31 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
 
   if (pathname === '/api/threads' && method === 'POST') {
     const body = await readJsonBody(req)
-    sendJson(res, 200, { ok: store.saveThreads(Array.isArray(body) ? body : body.threads || []) })
+    const threads = Array.isArray(body) ? body : body.threads || []
+    const deletedIds = Array.isArray(body?.deletedIds) ? body.deletedIds : []
+    for (const th of threads) {
+      if (th?.workspace) allowWorkspaceRoot(th.workspace)
+    }
+    sendJson(res, 200, { ok: store.saveThreads(threads, deletedIds) })
+    return true
+  }
+
+  if (pathname === '/api/projects' && method === 'GET') {
+    const list = store.loadProjects()
+    for (const p of list) {
+      if (p?.path) allowWorkspaceRoot(p.path)
+    }
+    sendJson(res, 200, list)
+    return true
+  }
+
+  if (pathname === '/api/projects' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const list = Array.isArray(body) ? body : body.projects || []
+    for (const p of list) {
+      if (p?.path) allowWorkspaceRoot(p.path)
+    }
+    sendJson(res, 200, { ok: store.saveProjects(list) })
     return true
   }
 
@@ -558,7 +693,14 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     const allowCloudCache = isPathSameOrInside(store.getCloudCacheDir(), resolved)
     const allowDrafts = isPathSameOrInside(draftsEngine.getDefaultDraftsDir(), resolved)
     const allowProject = isPathSameOrInside(path.resolve(__dirname, '..'), resolved)
-    if (!allowAttachments && !allowCloudCache && !allowDrafts && !allowProject) {
+    let allowWorkspace = false
+    for (const root of allowedWorkspaceRoots) {
+      if (isPathSameOrInside(root, resolved)) {
+        allowWorkspace = true
+        break
+      }
+    }
+    if (!allowAttachments && !allowCloudCache && !allowDrafts && !allowProject && !allowWorkspace) {
       res.writeHead(403)
       res.end('Forbidden')
       return true
@@ -579,29 +721,41 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     return true
   }
 
+  if (pathname === '/api/workspace/register' && method === 'POST') {
+    const body = await readJsonBody(req)
+    allowWorkspaceRoot(body.cwd)
+    sendJson(res, 200, { ok: true })
+    return true
+  }
+
   if (pathname === '/api/workspace/files' && method === 'GET') {
     const cwd =
       parsedUrl.searchParams.get('cwd') ||
       cloudDriveEngine.getDefaultWorkspaceUriOrPath()
     if (cloudDriveEngine.isCloudPath(cwd)) {
       const refresh = parsedUrl.searchParams.get('refresh') === '1'
+      const depth = Number(parsedUrl.searchParams.get('depth') || 2)
       sendJson(
         res,
         200,
         await cloudDriveEngine.listCloudFiles(cwd, {
-          recursive: true,
-          maxDepth: 2,
+          recursive: depth > 1,
+          maxDepth: depth > 1 ? Math.min(depth, 3) : 1,
           forceRefresh: refresh,
         }),
       )
       return true
     }
+    allowWorkspaceRoot(cwd)
     sendJson(res, 200, await workspaceEngine.listWorkspaceFiles(cwd))
     return true
   }
 
   if (pathname === '/api/workspace/read' && method === 'POST') {
     const body = await readJsonBody(req)
+    if (body.cwd && !cloudDriveEngine.isCloudPath(body.cwd)) {
+      allowWorkspaceRoot(body.cwd)
+    }
     const file = cloudDriveEngine.isCloudPath(body.cwd)
       ? await cloudDriveEngine.readCloudFile(body.cwd, body.relPath)
       : await workspaceEngine.readWorkspaceFile(body.cwd, body.relPath)
@@ -755,9 +909,26 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
       : path.join(distDir, 'index.html')
 
   const ext = path.extname(finalFile).toLowerCase()
+  if (ext === '.html') {
+    // P0-6：向同源 index.html 注入本次启动的随机会话令牌，供浏览器模式自动鉴权
+    let html = fs.readFileSync(finalFile, 'utf8')
+    const tokenScript = `<script>window.__AI_DESK_TOKEN__=${JSON.stringify(SERVER_AUTH_TOKEN)};</script>`
+    if (html.includes('</head>')) {
+      html = html.replace('</head>', `${tokenScript}</head>`)
+    } else {
+      html = `${tokenScript}${html}`
+    }
+    res.writeHead(200, {
+      'Content-Type': MIME_MAP['.html'],
+      'Cache-Control': 'no-store',
+    })
+    res.end(html)
+    return true
+  }
+
   res.writeHead(200, {
     'Content-Type': MIME_MAP[ext] || 'application/octet-stream',
-    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000',
+    'Cache-Control': 'public, max-age=31536000',
   })
   fs.createReadStream(finalFile).pipe(res)
   return true
@@ -780,13 +951,17 @@ function startLocalServer(options = {}) {
   const distDir = options.distDir || getDistDir()
   if (options.dataRoot) {
     store.setDataRoot(options.dataRoot)
+    runtimeLog.setLogRoot(options.dataRoot)
   } else if (!store.getDataRoot || !fs.existsSync(store.getAttachmentsDir())) {
     try {
-      store.setDataRoot(getDefaultDataRoot())
+      const defRoot = getDefaultDataRoot()
+      store.setDataRoot(defRoot)
+      runtimeLog.setLogRoot(defRoot)
     } catch {
       // ignore if already initialized
     }
   }
+  seedAllowedWorkspaceRoots()
 
   // 启动时确保检查一次环境变量（不打印密钥）
   geminiApi.hasGeminiApiKey()
@@ -797,6 +972,7 @@ function startLocalServer(options = {}) {
         const parsedUrl = new URL(req.url || '/', `http://${DEFAULT_HOST}:${port}`)
         await handleApiRequest(req, res, parsedUrl, distDir)
       } catch (err) {
+        runtimeLog.error('localServer', `Request error on ${req.method} ${req.url}`, err)
         if (!res.headersSent) {
           sendJson(res, 500, {
             ok: false,
@@ -810,7 +986,7 @@ function startLocalServer(options = {}) {
 
     server.on('error', (err) => {
       if (err && err.code === 'EADDRINUSE') {
-        // 如果端口已被同机另一个 AI Desk 后端占用，和平复用该地址而不是崩溃
+        runtimeLog.warn('localServer', `Port ${port} already in use; reusing existing backend`)
         activePort = port
         resolve({
           ok: true,
@@ -819,6 +995,7 @@ function startLocalServer(options = {}) {
           alreadyRunning: true,
         })
       } else {
+        runtimeLog.error('localServer', 'Server listen error', err)
         resolve({
           ok: false,
           error: err instanceof Error ? err.message : String(err),
@@ -831,6 +1008,10 @@ function startLocalServer(options = {}) {
     server.listen(port, DEFAULT_HOST, () => {
       activeServer = server
       activePort = port
+      runtimeLog.info(
+        'localServer',
+        `Started AI Desk v${pkgVersion} local backend on http://${DEFAULT_HOST}:${port}`,
+      )
       resolve({
         ok: true,
         url: `http://${DEFAULT_HOST}:${port}`,

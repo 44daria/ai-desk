@@ -38,8 +38,19 @@ export function ensureWebBridge() {
     }
   }
 
+  function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+    const token =
+      (window as unknown as { __AI_DESK_TOKEN__?: string }).__AI_DESK_TOKEN__ || ''
+    return {
+      ...(extra || {}),
+      ...(token ? { 'X-AiDesk-Token': token } : {}),
+    }
+  }
+
   async function apiGet<T>(url: string): Promise<T> {
-    const res = await fetch(`${base}${url}`)
+    const res = await fetch(`${base}${url}`, {
+      headers: getAuthHeaders(),
+    })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     return (await res.json()) as T
   }
@@ -47,7 +58,7 @@ export function ensureWebBridge() {
   async function apiPost<T>(url: string, body: unknown): Promise<T> {
     const res = await fetch(`${base}${url}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body ?? {}),
     })
     if (!res.ok) {
@@ -121,6 +132,10 @@ export function ensureWebBridge() {
     pickDraftsDir: async () => null,
     getCloudStatus: () => apiGet('/api/cloud/status'),
     updateCloudConfig: (patch) => apiPost('/api/cloud/config', patch),
+    updateCloudCredentials: (clientId, clientSecret) =>
+      apiPost('/api/cloud/credentials', { clientId, clientSecret }),
+    getLogInfo: () => apiGet('/api/logs/info'),
+    openLogFile: () => apiPost('/api/logs/open', {}),
     startCloudAuth: (remoteName = '') => apiPost('/api/cloud/auth/start', { remoteName }),
     cancelCloudAuth: () => apiPost('/api/cloud/auth/cancel', {}),
     listCloudFolders: (uri = '', refresh = false) =>
@@ -170,8 +185,13 @@ export function ensureWebBridge() {
     },
 
     loadThreads: () => apiGet('/api/threads'),
-    saveThreads: async (threads) => {
-      const r = await apiPost<{ ok: boolean }>('/api/threads', threads)
+    saveThreads: async (threads, deletedIds = []) => {
+      const r = await apiPost<{ ok: boolean }>('/api/threads', { threads, deletedIds })
+      return r.ok
+    },
+    loadProjects: () => apiGet('/api/projects'),
+    saveProjects: async (projects) => {
+      const r = await apiPost<{ ok: boolean }>('/api/projects', { projects })
       return r.ok
     },
     loadPrompts: () => apiGet('/api/prompts'),
@@ -196,9 +216,20 @@ export function ensureWebBridge() {
       )
       return entered && entered.trim() ? entered.trim() : null
     },
-    registerWorkspace: async () => true,
-    listWorkspaceFiles: (cwd) =>
-      apiGet(`/api/workspace/files?cwd=${encodeURIComponent(cwd)}`),
+    registerWorkspace: async (cwd) => {
+      try {
+        const r = await apiPost<{ ok: boolean }>('/api/workspace/register', { cwd })
+        return r.ok
+      } catch {
+        return false
+      }
+    },
+    listWorkspaceFiles: (cwd, options) => {
+      const params = new URLSearchParams({ cwd })
+      if (options?.depth) params.set('depth', String(options.depth))
+      if (options?.refresh) params.set('refresh', '1')
+      return apiGet(`/api/workspace/files?${params.toString()}`)
+    },
     readWorkspaceFile: (cwd, relPath) =>
       apiPost('/api/workspace/read', { cwd, relPath }),
     saveWorkspaceFile: (cwd, relPath, content) =>

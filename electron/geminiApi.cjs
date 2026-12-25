@@ -1098,6 +1098,8 @@ async function streamGeminiChat(
   let allowTools = useTools
   let fullAssistantText = ''
 
+  onEvent({ requestId, agentId: 'gemini', type: 'model_used', model: activeModel })
+
   try {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       let response = await doFetch(allowThinking, allowTools, activeModel)
@@ -1110,6 +1112,7 @@ async function streamGeminiChat(
         const reasonLabel = response.status === 429 ? '当前 API Key 额度受限 (429)' : '临时高负载 (503)'
         const prevModel = activeModel
         activeModel = 'gemini-3.5-flash-lite'
+        onEvent({ requestId, agentId: 'gemini', type: 'model_used', model: activeModel })
         onEvent({
           requestId,
           agentId: 'gemini',

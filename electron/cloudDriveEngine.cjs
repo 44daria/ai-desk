@@ -11,15 +11,17 @@ const { toAssetUrl } = require('./pathSafety.cjs')
 
 const CLOUD_SCHEME = 'gdrive://'
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+const MAX_CLOUD_UPLOAD_BYTES = 10 * 1024 * 1024 // 控制面交互文件单文件硬上限 10 MiB
 const MAX_TEXT_READ_BYTES = 512 * 1024
 const LIST_CACHE_TTL_MS = 25 * 1000
+const DISK_CACHE_STALE_MS = 12 * 60 * 1000 // 磁盘目录缓存 12 分钟内秒开 + 后台静默刷新
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg'])
 const AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.flac'])
 const VIDEO_EXTS = new Set(['.mp4', '.webm'])
 const CSV_EXTS = new Set(['.csv', '.tsv'])
 
-// 严禁把大型仿真求解二进制通过自动草稿/云端编辑误传到云盘交互区
+// 严禁把大型仿真求解二进制、安装包与压缩包通过任何云端回传或直写误传到云盘交互区
 const BLOCKED_CLOUD_UPLOAD_EXTS = new Set([
   '.mph',
   '.mphbin',
@@ -29,10 +31,90 @@ const BLOCKED_CLOUD_UPLOAD_EXTS = new Set([
   '.exe',
   '.msi',
   '.dmg',
+  '.zip',
+  '.7z',
+  '.rar',
+  '.tar',
+  '.gz',
+  '.bz2',
+  '.xz',
+  '.class',
+  '.iso',
+  '.bin',
+  '.dll',
+  '.so',
+  '.dylib',
 ])
 
 let cachedRclonePath = null
 const listCache = new Map() // cacheKey -> { ts, items }
+const inflightListRefreshes = new Map() // cacheKey -> Promise
+let diskCacheLoaded = false
+
+function getDiskCachePath() {
+  return path.join(store.getDataRoot(), 'cloud-tree-cache.json')
+}
+
+function hydrateDiskCacheOnce() {
+  if (diskCacheLoaded) return
+  diskCacheLoaded = true
+  try {
+    const file = getDiskCachePath()
+    if (!fs.existsSync(file)) return
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v && Array.isArray(v.items) && typeof v.ts === 'number') {
+          listCache.set(k, { ts: v.ts, items: v.items })
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+}
+
+function persistDiskCache() {
+  try {
+    const obj = {}
+    let count = 0
+    for (const [k, v] of listCache.entries()) {
+      if (count >= 40) break
+      if (v && Array.isArray(v.items)) {
+        obj[k] = { ts: v.ts, items: v.items.slice(0, 600) }
+        count++
+      }
+    }
+    store.writeJsonAtomic(getDiskCachePath(), obj)
+  } catch {
+    // ignore
+  }
+}
+
+function validateCloudUploadFile(relPath, byteLength) {
+  const ext = path.extname(String(relPath || '')).toLowerCase()
+  if (BLOCKED_CLOUD_UPLOAD_EXTS.has(ext)) {
+    return {
+      ok: false,
+      reason: `安全拦截：禁止上传大型二进制/模型/压缩包文件 (${ext}) 至云端交互区`,
+    }
+  }
+  let size = byteLength
+  if (typeof size !== 'number' && relPath && fs.existsSync(relPath)) {
+    try {
+      size = fs.statSync(relPath).size
+    } catch {
+      size = undefined
+    }
+  }
+  if (typeof size === 'number' && size > MAX_CLOUD_UPLOAD_BYTES) {
+    return {
+      ok: false,
+      reason: `安全拦截：文件体积 ${(size / 1024 / 1024).toFixed(2)} MiB 超过云端交互区单文件 10 MiB 上限`,
+    }
+  }
+  return { ok: true }
+}
 
 // 进行中的 OAuth 浏览器授权状态
 const authSession = {
@@ -272,6 +354,17 @@ async function getCloudStatus() {
     authSession.state = 'connected'
   }
 
+  let hasCustomClientId = false
+  if (connected) {
+    try {
+      const { stdout } = await execRclone(['config', 'dump'], { timeoutMs: 5000 })
+      const dump = JSON.parse(stdout || '{}')
+      hasCustomClientId = Boolean(dump?.[effectiveConfig.remoteName]?.client_id)
+    } catch {
+      hasCustomClientId = false
+    }
+  }
+
   return {
     provider: 'google-drive',
     rcloneInstalled: Boolean(bin),
@@ -286,6 +379,7 @@ async function getCloudStatus() {
     defaultDraftsCloudDir: effectiveConfig.defaultDraftsCloudDir,
     mirrorDraftsToLocal: effectiveConfig.mirrorDraftsToLocal,
     localMirrorDir: draftsEngine.getDefaultDraftsDir(),
+    hasCustomClientId,
     proxyStatus: systemProxy.describeProxyStatus(),
     authState: authSession.state,
     authUrl: authSession.authUrl,
@@ -430,59 +524,123 @@ async function startCloudAuth(remoteNameInput = '') {
 }
 
 /**
- * 列出 Google Drive 云端目录内容（兼容 WorkspaceFileEntry 格式）
+ * 列出 Google Drive 云端目录内容（兼容 WorkspaceFileEntry 格式）：
+ * - 磁盘缓存秒开（Stale-While-Revalidate）：有缓存时 10ms 内秒出列表并在后台静默刷新，彻底根治弹窗转圈 35 秒！
+ * - 单次并发去重，避免弹窗 + 侧栏同时触发重复 rclone 进程撞限速
  */
+async function fetchCloudFilesLive(parsed, cacheKey, { recursive, maxDepth, dirsOnly }) {
+  if (inflightListRefreshes.has(cacheKey)) {
+    return inflightListRefreshes.get(cacheKey)
+  }
+
+  const promise = (async () => {
+    const args = ['lsjson', parsed.rcloneSpec]
+    if (recursive) {
+      args.push('--recursive', '--max-depth', String(maxDepth))
+    }
+    if (dirsOnly) {
+      args.push('--dirs-only', '--no-modtime', '--no-mimetype')
+    }
+
+    const { stdout } = await execRclone(args, { timeoutMs: 25000 })
+    let raw = []
+    try {
+      raw = JSON.parse(stdout || '[]')
+    } catch {
+      raw = []
+    }
+
+    const items = raw
+      .filter((item) => item && item.Name)
+      .map((item) => {
+        const relPath = String(item.Path || item.Name).replace(/\\/g, '/')
+        const isDir = Boolean(item.IsDir)
+        const ext = isDir ? undefined : path.extname(item.Name).toLowerCase()
+        return {
+          name: item.Name,
+          relPath,
+          isDir,
+          size: typeof item.Size === 'number' && item.Size > 0 ? item.Size : 0,
+          ext,
+          modTime: item.ModTime || null,
+          mimeType: item.MimeType || null,
+          cloudUri: joinCloudUri(parsed.uri, relPath),
+        }
+      })
+      .sort((a, b) => {
+        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+        return a.relPath.localeCompare(b.relPath)
+      })
+
+    listCache.set(cacheKey, { ts: Date.now(), items })
+    persistDiskCache()
+    return items
+  })().finally(() => {
+    inflightListRefreshes.delete(cacheKey)
+  })
+
+  inflightListRefreshes.set(cacheKey, promise)
+  return promise
+}
+
 async function listCloudFiles(
   cloudUri,
   { recursive = false, maxDepth = 2, dirsOnly = false, forceRefresh = false } = {},
 ) {
+  hydrateDiskCacheOnce()
   const parsed = parseCloudUri(cloudUri)
   const cacheKey = `${parsed.rcloneSpec}|r=${recursive}|d=${maxDepth}|do=${dirsOnly}`
   const cached = listCache.get(cacheKey)
-  if (!forceRefresh && cached && Date.now() - cached.ts < LIST_CACHE_TTL_MS) {
-    return cached.items
+
+  if (!forceRefresh && cached) {
+    const age = Date.now() - cached.ts
+    if (age < LIST_CACHE_TTL_MS) {
+      return cached.items
+    }
+    if (age < DISK_CACHE_STALE_MS) {
+      // 立即返回磁盘缓存（秒开零转圈），同时后台静默刷新最新云端目录
+      void fetchCloudFilesLive(parsed, cacheKey, { recursive, maxDepth, dirsOnly }).catch(
+        () => {},
+      )
+      return cached.items
+    }
   }
 
-  const args = ['lsjson', parsed.rcloneSpec]
-  if (recursive) {
-    args.push('--recursive', '--max-depth', String(maxDepth))
-  }
-  if (dirsOnly) {
-    args.push('--dirs-only')
-  }
-
-  const { stdout } = await execRclone(args, { timeoutMs: 30000 })
-  let raw = []
   try {
-    raw = JSON.parse(stdout || '[]')
-  } catch {
-    raw = []
+    return await fetchCloudFilesLive(parsed, cacheKey, { recursive, maxDepth, dirsOnly })
+  } catch (err) {
+    if (!forceRefresh && cached?.items) {
+      return cached.items
+    }
+    throw err
   }
+}
 
-  const items = raw
-    .filter((item) => item && item.Name)
-    .map((item) => {
-      const relPath = String(item.Path || item.Name).replace(/\\/g, '/')
-      const isDir = Boolean(item.IsDir)
-      const ext = isDir ? undefined : path.extname(item.Name).toLowerCase()
-      return {
-        name: item.Name,
-        relPath,
-        isDir,
-        size: typeof item.Size === 'number' && item.Size > 0 ? item.Size : 0,
-        ext,
-        modTime: item.ModTime || null,
-        mimeType: item.MimeType || null,
-        cloudUri: joinCloudUri(parsed.uri, relPath),
-      }
-    })
-    .sort((a, b) => {
-      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
-      return a.relPath.localeCompare(b.relPath)
-    })
-
-  listCache.set(cacheKey, { ts: Date.now(), items })
-  return items
+/**
+ * 可选提速配置：允许用户把自己的免费 Google Cloud client_id / client_secret 写入 rclone，
+ * 永久摆脱公共 client_id 高峰期限速退避（让每次云端操作稳定 <1 秒）。
+ */
+async function updateRcloneClientCredentials(clientId, clientSecret) {
+  const cfg = store.loadCloudConfig()
+  const remoteName = cfg.remoteName || 'gdrive'
+  const cid = String(clientId || '').trim()
+  const csec = String(clientSecret || '').trim()
+  if ((cid && !csec) || (!cid && csec)) {
+    return { ok: false, error: '请同时填写 client_id 和 client_secret（或同时留空还原默认）' }
+  }
+  await execRclone(
+    ['config', 'update', remoteName, 'client_id', cid, 'client_secret', csec],
+    { timeoutMs: 15000 },
+  )
+  invalidateCloudCache(remoteName)
+  return {
+    ok: true,
+    remoteName,
+    hasCustomClientId: Boolean(cid),
+    message: cid
+      ? '专属 Google Drive client_id 已配置，云端请求将不再受公共额度限速！'
+      : '已还原 rclone 默认公共凭据',
+  }
 }
 
 /**
@@ -645,12 +803,11 @@ async function writeCloudFile(cloudUri, relPath, content, { mirrorLocalDir = '' 
     throw new Error('缺少云端目标文件路径')
   }
 
-  const ext = path.extname(parsed.relPath).toLowerCase()
-  if (BLOCKED_CLOUD_UPLOAD_EXTS.has(ext)) {
-    throw new Error(`安全拦截：不允许通过云端直写上传大型二进制/模型文件 (${ext})`)
-  }
-
   const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content ?? ''), 'utf8')
+  const gate = validateCloudUploadFile(parsed.relPath, buf.length)
+  if (!gate.ok) {
+    throw new Error(gate.reason)
+  }
   const hash = sha256Buffer(buf)
 
   const cacheRoot = path.join(store.getCloudCacheDir(), parsed.remoteName)
@@ -782,8 +939,9 @@ async function saveCloudDraft({
   // 1. 先写入云端 Google Drive
   const cloudResult = await writeCloudFile(baseUri, safeName, finalMarkdown)
 
-  // 2. 如勾选镜像本地，则同时保存到本地草稿目录（AI_DESK_DRAFTS_DIR / 默认草稿目录）
+  // 2. 如勾选镜像本地，则同时保存到本地草稿目录（AI_DESK_DRAFTS_DIR / 默认草稿目录）并严格比对 SHA-256
   let localSaved = null
+  let mirrorSha256Match = null
   if (mirrorToLocal) {
     try {
       localSaved = draftsEngine.saveLocalDraft({
@@ -795,6 +953,10 @@ async function saveCloudDraft({
         copyAttachments,
         overwrite: true,
       })
+      if (localSaved?.path && fs.existsSync(localSaved.path)) {
+        const localHash = sha256Buffer(fs.readFileSync(localSaved.path))
+        mirrorSha256Match = localHash === cloudResult.sha256
+      }
     } catch {
       // 云端已保存成功，本地镜像失败不阻断云端主流程
     }
@@ -809,6 +971,7 @@ async function saveCloudDraft({
     dirPath: baseUri,
     localMirrorPath: localSaved?.path || null,
     sha256: cloudResult.sha256,
+    mirrorSha256Match,
     bytes: cloudResult.size,
     copiedImages: uploadedImages.length,
     savedAt: Date.now(),
@@ -884,8 +1047,136 @@ function buildCloudPromptContext(workspace) {
   }
 }
 
+/**
+ * P0-3：云端缓存目录快照与本轮结束自动受控回传（含黑名单/10 MiB 拦截、远程冲突改名保护、2 次重试与 SHA-256 校验）
+ */
+function snapshotLocalCacheWorkspace(localDir = getEffectiveLocalCwd('gdrive://')) {
+  const snap = new Map()
+  if (!localDir || !fs.existsSync(localDir)) return snap
+  const skip = new Set(['node_modules', '.git', '.tmp', '__pycache__'])
+
+  function walk(dir, depth) {
+    if (depth > 5 || snap.size >= 400) return
+    let entries = []
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      if (e.name.startsWith('.') || e.name.endsWith('.tmp') || e.name.endsWith('.lock')) continue
+      const full = path.join(dir, e.name)
+      if (e.isDirectory()) {
+        if (!skip.has(e.name)) walk(full, depth + 1)
+      } else if (e.isFile()) {
+        try {
+          const st = fs.statSync(full)
+          const rel = path.relative(localDir, full).replace(/\\/g, '/')
+          let sha256 = null
+          if (st.size <= MAX_CLOUD_UPLOAD_BYTES) {
+            sha256 = sha256Buffer(fs.readFileSync(full))
+          }
+          snap.set(rel, { mtimeMs: st.mtimeMs, size: st.size, sha256 })
+        } catch {
+          // ignore unreadable
+        }
+      }
+    }
+  }
+
+  walk(localDir, 0)
+  return snap
+}
+
+async function syncLocalWorkspaceChangesToCloud(cloudUri, localDirOrSnap, maybeSnap) {
+  const result = { uploaded: [], blocked: [], failed: [] }
+  const isTwoArg = localDirOrSnap instanceof Map
+  const localDir = isTwoArg
+    ? getEffectiveLocalCwd('gdrive://')
+    : localDirOrSnap || getEffectiveLocalCwd('gdrive://')
+  const beforeSnap = isTwoArg ? localDirOrSnap : maybeSnap || new Map()
+  if (!isCloudPath(cloudUri) || !localDir || !fs.existsSync(localDir)) return result
+
+  const afterSnap = snapshotLocalCacheWorkspace(localDir)
+  const changed = []
+  for (const [rel, meta] of afterSnap.entries()) {
+    const prev = beforeSnap.get(rel)
+    if (!prev || prev.size !== meta.size || prev.sha256 !== meta.sha256 || Math.abs(prev.mtimeMs - meta.mtimeMs) > 500) {
+      changed.push({ rel, meta })
+    }
+  }
+  if (changed.length === 0) return result
+
+  const parsedBase = parseCloudUri(cloudUri)
+  for (const { rel, meta } of changed) {
+    const gate = validateCloudUploadFile(rel, meta.size)
+    if (!gate.ok) {
+      result.blocked.push({ relPath: rel, reason: gate.reason })
+      continue
+    }
+
+    const absLocal = path.join(localDir, ...rel.split('/'))
+    let targetRel = rel
+    let conflictRenamed = false
+
+    // 冲突检测：若远端已存在同名文件且远端哈希既不等于本地旧快照也不等于本次新内容，则写冲突副本绝不静默覆盖
+    try {
+      const checkSpec = parseCloudUri(joinCloudUri(cloudUri, rel)).rcloneSpec
+      const { stdout } = await execRclone(['lsjson', '--stat', '--hash', checkSpec], {
+        timeoutMs: 12000,
+      })
+      const remoteMeta = JSON.parse(stdout || 'null')
+      const remoteSha = remoteMeta?.Hashes?.sha256 || remoteMeta?.Hashes?.SHA256 || null
+      const prevLocalSha = beforeSnap.get(rel)?.sha256 || null
+      if (remoteSha && remoteSha !== meta.sha256 && (!prevLocalSha || remoteSha !== prevLocalSha)) {
+        const ext = path.extname(rel)
+        const stem = rel.slice(0, rel.length - ext.length)
+        targetRel = `${stem}-conflict-${formatDatePrefix()}${ext}`
+        conflictRenamed = true
+      }
+    } catch {
+      // 远端不存在同名文件（正常新建路径）
+    }
+
+    const targetParsed = parseCloudUri(joinCloudUri(cloudUri, targetRel))
+    let uploadedOk = false
+    let lastErr = ''
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await execRclone(['copyto', absLocal, targetParsed.rcloneSpec], { timeoutMs: 35000 })
+        uploadedOk = true
+        break
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : String(err)
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 800))
+      }
+    }
+
+    if (uploadedOk) {
+      result.uploaded.push({
+        relPath: targetRel,
+        cloudUri: targetParsed.uri,
+        sha256: meta.sha256,
+        size: meta.size,
+        conflictRenamed,
+      })
+    } else {
+      const friendlyErr = /RATE_LIMIT_EXCEEDED|rateLimitExceeded|Quota exceeded/i.test(lastErr)
+        ? 'Google Drive 公共 OAuth 限速（请在「工作区切换 → 云端提速设置」填写免费专属 Client ID 永久提速）'
+        : (lastErr || '回传失败').slice(0, 220)
+      result.failed.push({ relPath: rel, error: friendlyErr })
+    }
+  }
+
+  if (result.uploaded.length > 0) {
+    invalidateCloudCache(parsedBase.remoteName)
+  }
+  return result
+}
+
 module.exports = {
   CLOUD_SCHEME,
+  MAX_CLOUD_UPLOAD_BYTES,
   isCloudPath,
   normalizeCloudRel,
   parseCloudUri,
@@ -896,16 +1187,20 @@ module.exports = {
   findRcloneBinary,
   getCloudStatus,
   updateCloudConfig,
+  updateRcloneClientCredentials,
   startCloudAuth,
   cancelCloudAuth,
   listCloudFiles,
   readCloudFile,
   writeCloudFile,
+  validateCloudUploadFile,
   createCloudFolder,
   attachCloudFile,
   saveCloudDraft,
   listCloudDrafts,
   getEffectiveLocalCwd,
   buildCloudPromptContext,
+  snapshotLocalCacheWorkspace,
+  syncLocalWorkspaceChangesToCloud,
   invalidateCloudCache,
 }
