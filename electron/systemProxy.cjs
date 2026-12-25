@@ -180,7 +180,7 @@ function buildCliEnv(extraEnv = {}, { refresh = false } = {}) {
         env.HTTPS_PROXY = sys.https
         env.https_proxy = sys.https
       }
-      if (sys.all) {
+      if (sys.all && /^socks/i.test(sys.all)) {
         env.ALL_PROXY = sys.all
         env.all_proxy = sys.all
       }

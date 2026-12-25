@@ -190,10 +190,21 @@ async function execRclone(args, { timeoutMs = 25000 } = {}) {
   if (!bin) {
     throw new Error('本机未检测到 rclone，请先安装 rclone（Windows 可运行 winget install Rclone.Rclone，macOS 可运行 brew install rclone）')
   }
+  const fullArgs = [
+    ...args,
+    '--contimeout',
+    '10s',
+    '--timeout',
+    '20s',
+    '--retries',
+    '2',
+    '--low-level-retries',
+    '3',
+  ]
   return new Promise((resolve, reject) => {
     execFile(
       bin,
-      args,
+      fullArgs,
       {
         timeout: timeoutMs,
         windowsHide: true,
