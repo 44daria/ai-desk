@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   Slash,
   Plus,
+  Sparkles,
 } from 'lucide-react'
 import type {
   AgentId,
@@ -21,6 +22,7 @@ import type {
   AgentQuotaInfo,
   AttachmentItem,
   ExecutionMode,
+  SkillItem,
   WorkspaceFileEntry,
 } from '../types'
 import { ModelPickerPill } from './ModelPickerPill'
@@ -51,6 +53,10 @@ export interface ComposerProps {
   value: string
   attachments: AttachmentItem[]
   workspaceFiles: WorkspaceFileEntry[]
+  availableSkills?: SkillItem[]
+  activeSkills?: SkillItem[]
+  onToggleSkill?: (skill: SkillItem) => void
+  onOpenSkillsPanel?: () => void
   isRunning: boolean
   execMode: ExecutionMode
   targetLabel: string
@@ -99,6 +105,10 @@ export function Composer({
   value,
   attachments,
   workspaceFiles,
+  availableSkills = [],
+  activeSkills = [],
+  onToggleSkill,
+  onOpenSkillsPanel,
   isRunning,
   execMode,
   targetLabel,
@@ -143,10 +153,37 @@ export function Composer({
   const slashCandidates = useMemo(() => {
     if (!value.startsWith('/') || value.includes('\n')) return []
     const q = value.slice(1).trim().toLowerCase()
-    return SLASH_COMMANDS.filter(
+    const builtin = SLASH_COMMANDS.filter(
       (c) => c.cmd.slice(1).includes(q) || c.label.toLowerCase().includes(q),
-    )
-  }, [value])
+    ).map((c) => ({
+      kind: 'cmd' as const,
+      key: `cmd-${c.id}`,
+      cmdId: c.id,
+      title: c.cmd,
+      subtitle: c.label,
+      hint: c.hint,
+    }))
+
+    const matchedSkills = availableSkills
+      .filter(
+        (s) =>
+          !q ||
+          s.slug.toLowerCase().includes(q) ||
+          s.name.toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q),
+      )
+      .slice(0, 10)
+      .map((s) => ({
+        kind: 'skill' as const,
+        key: `skill-${s.id}`,
+        skill: s,
+        title: `/${s.slug}`,
+        subtitle: s.source,
+        hint: s.description.slice(0, 44),
+      }))
+
+    return [...builtin, ...matchedSkills]
+  }, [value, availableSkills])
 
   const fileCandidates = useMemo(() => {
     if (mentionQuery === null) return []
@@ -178,9 +215,13 @@ export function Composer({
     textareaRef.current?.focus()
   }
 
-  const runSlash = (id: SlashCmdId) => {
+  const runSlashItem = (item: (typeof slashCandidates)[number]) => {
     onChange('')
-    onSlashCommand(id)
+    if (item.kind === 'cmd') {
+      onSlashCommand(item.cmdId)
+    } else if (item.kind === 'skill') {
+      onToggleSkill?.(item.skill)
+    }
     textareaRef.current?.focus()
   }
 
@@ -273,7 +314,7 @@ export function Composer({
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault()
-        runSlash(slashCandidates[slashIdx].id)
+        runSlashItem(slashCandidates[slashIdx])
         return
       }
       if (e.key === 'Escape') {
@@ -318,32 +359,46 @@ export function Composer({
   return (
     <div className="relative shrink-0 border-t border-stone-100 bg-white/95 px-4 py-3 backdrop-blur-md dark:border-zinc-800/80 dark:bg-[#0D0D10]/95">
       <div className="relative mx-auto max-w-4xl">
-        {/* `/` 斜杠快捷命令浮层 */}
+        {/* `/` 斜杠快捷命令 & 本机全部 Skill 触发浮层 */}
         {slashCandidates.length > 0 && (
-          <div className="absolute bottom-full left-0 z-30 mb-2 w-80 overflow-hidden rounded-xl border border-stone-200 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
-            <div className="flex items-center gap-1.5 border-b border-stone-100 px-3 py-1.5 text-[10.5px] font-medium text-stone-400 dark:border-zinc-800">
-              <Slash className="h-3 w-3" />
-              斜杠快捷命令（Enter 执行）
+          <div className="absolute bottom-full left-0 z-30 mb-2 w-96 max-w-[92vw] overflow-hidden rounded-xl border border-stone-200 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+            <div className="flex items-center justify-between border-b border-stone-100 px-3 py-1.5 text-[10.5px] font-medium text-stone-400 dark:border-zinc-800">
+              <span className="inline-flex items-center gap-1.5">
+                <Slash className="h-3 w-3" />
+                快捷命令 & 本机 Skills（Enter 装入/执行）
+              </span>
+              <span className="font-mono text-[10px]">{slashCandidates.length} 项</span>
             </div>
-            <div className="p-1">
+            <div className="max-h-64 overflow-y-auto p-1">
               {slashCandidates.map((item, idx) => (
                 <button
-                  key={item.id}
+                  key={item.key}
                   type="button"
-                  onClick={() => runSlash(item.id)}
-                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                  onClick={() => runSlashItem(item)}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                     idx === slashIdx
                       ? 'bg-stone-100 text-stone-900 dark:bg-zinc-800 dark:text-zinc-100'
                       : 'text-stone-600 hover:bg-stone-50 dark:text-zinc-300 dark:hover:bg-zinc-800/60'
                   }`}
                 >
-                  <div>
-                    <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
-                      {item.cmd}
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {item.kind === 'skill' && (
+                      <Sparkles className="h-3 w-3 shrink-0 text-violet-500" />
+                    )}
+                    <span
+                      className={`shrink-0 font-mono font-semibold ${
+                        item.kind === 'skill'
+                          ? 'text-violet-600 dark:text-violet-400'
+                          : 'text-indigo-600 dark:text-indigo-400'
+                      }`}
+                    >
+                      {item.title}
                     </span>
-                    <span className="ml-2 font-medium">{item.label}</span>
+                    <span className="truncate text-[11px] font-medium opacity-80">
+                      {item.subtitle}
+                    </span>
                   </div>
-                  <span className="truncate pl-2 text-[10px] text-stone-400">
+                  <span className="max-w-36 truncate text-[10px] text-stone-400">
                     {item.hint}
                   </span>
                 </button>
@@ -393,6 +448,32 @@ export function Composer({
         {voiceError && (
           <div className="mb-1.5 px-2 text-[11px] text-amber-600 dark:text-amber-400">
             {voiceError}
+          </div>
+        )}
+
+        {/* 已装入的跨引擎 Skills 胶囊条 */}
+        {activeSkills.length > 0 && (
+          <div className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1">
+            <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-violet-600 dark:text-violet-400">
+              <Sparkles className="h-3 w-3" />
+              已挂载 Skill：
+            </span>
+            {activeSkills.map((sk) => (
+              <span
+                key={sk.id}
+                title={`${sk.source} · ${sk.path}`}
+                className="inline-flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 font-mono text-[11px] font-medium text-violet-700 dark:border-violet-500/35 dark:bg-violet-500/15 dark:text-violet-300"
+              >
+                /{sk.slug}
+                <button
+                  type="button"
+                  onClick={() => onToggleSkill?.(sk)}
+                  className="rounded-full p-0.5 hover:bg-violet-200/70 dark:hover:bg-violet-500/30"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            ))}
           </div>
         )}
 
@@ -521,6 +602,22 @@ export function Composer({
               )}
 
               <span className="mx-0.5 h-3.5 w-px bg-stone-200 dark:bg-zinc-800" />
+
+              <button
+                type="button"
+                onClick={onOpenSkillsPanel}
+                title={`管理与装入本机全部 Skills（当前已扫描 ${availableSkills.length} 个，或直接输入 / 搜索）`}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] transition ${
+                  activeSkills.length > 0
+                    ? 'bg-violet-50 font-medium text-violet-700 dark:bg-violet-500/15 dark:text-violet-300'
+                    : 'text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-violet-500" />
+                <span className="hidden sm:inline">
+                  技能{activeSkills.length > 0 ? ` (${activeSkills.length})` : ''}
+                </span>
+              </button>
 
               <button
                 type="button"

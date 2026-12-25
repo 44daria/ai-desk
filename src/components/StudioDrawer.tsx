@@ -21,6 +21,7 @@ import type {
   ChatMessage,
   CustomAcpAgent,
   DrawerTab,
+  SkillItem,
   SubagentRunRecord,
 } from '../types'
 import { OverviewTab } from './studio/OverviewTab'
@@ -85,6 +86,9 @@ export interface StudioDrawerProps {
   isWide?: boolean
   onToggleWide?: () => void
   messages?: ChatMessage[]
+  activeSkills?: SkillItem[]
+  onToggleActiveSkill?: (skill: SkillItem) => void
+  onSkillsLoaded?: (skills: SkillItem[]) => void
   onJumpToMessage?: (msgId: string) => void
   onSaveDraft?: () => void
   onOpenQuota?: () => void
@@ -310,6 +314,9 @@ export function StudioDrawer(props: StudioDrawerProps) {
       {activeTab === 'plugins' && (
         <PluginsTab
           workspace={workspace}
+          activeSkills={props.activeSkills || []}
+          onToggleActiveSkill={(sk) => props.onToggleActiveSkill?.(sk)}
+          onSkillsLoaded={props.onSkillsLoaded}
           onNotifyToast={props.onNotifyToast}
           onStartAcpChat={props.onStartAcpChat}
           onAcpAgentsChanged={props.onAcpAgentsChanged}

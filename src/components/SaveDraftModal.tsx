@@ -73,6 +73,23 @@ export function SaveDraftModal({
     }
   }
 
+  // 启动即预拉取一次默认草稿目录，点击「存草稿」瞬间立现真实路径（AI_DESK_DRAFTS_DIR / 默认目录），零闪烁
+  useEffect(() => {
+    let active = true
+    window.aiDesk
+      ?.getDraftsConfig?.()
+      .then((cfg) => {
+        if (active && cfg?.defaultDir) {
+          setDefaultDir(cfg.defaultDir)
+          setDirPath((cur) => cur || cfg.defaultDir)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
   useEffect(() => {
     if (!open) return
     setError(null)
@@ -81,15 +98,17 @@ export function SaveDraftModal({
     setContent(initialContent)
 
     const init = async () => {
-      let resolvedDir = ''
+      let resolvedDir = defaultDir
       try {
         const cfg = await window.aiDesk?.getDraftsConfig?.()
         if (cfg?.defaultDir) resolvedDir = cfg.defaultDir
       } catch {
         // fallback handled by backend
       }
-      setDefaultDir(resolvedDir)
-      setDirPath(resolvedDir)
+      if (resolvedDir) {
+        setDefaultDir(resolvedDir)
+        setDirPath(resolvedDir)
+      }
       await loadRecent(resolvedDir)
     }
     void init()

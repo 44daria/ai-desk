@@ -44,6 +44,7 @@ import type {
   ExecutionMode,
   PromptTemplate,
   QuotaSnapshot,
+  SkillItem,
   StreamEvent,
   SubagentRunRecord,
   Thread,
@@ -216,6 +217,8 @@ export default function App() {
   >({ agy: undefined, codex: undefined, claude: undefined, gemini: undefined })
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([])
   const [prompts, setPrompts] = useState<PromptTemplate[]>([])
+  const [availableSkills, setAvailableSkills] = useState<SkillItem[]>([])
+  const [activeSkills, setActiveSkills] = useState<SkillItem[]>([])
   const [customAcpAgents, setCustomAcpAgents] = useState<CustomAcpAgent[]>([])
   const [modelsCatalogs, setModelsCatalogs] = useState<
     Record<string, AgentModelsCatalog>
@@ -479,7 +482,7 @@ export default function App() {
     void fetchModelsForAgent(activeAgentId, false)
   }, [activeAgentId, modelsCatalogs, fetchModelsForAgent])
 
-  // 刷新工作区文件树索引
+  // 刷新工作区文件树与本机全部 Skills 索引
   useEffect(() => {
     if (!currentWorkspace || !window.aiDesk) return
     let cancelled = false
@@ -491,10 +494,42 @@ export default function App() {
       .catch(() => {
         if (!cancelled) setWorkspaceFiles([])
       })
+    window.aiDesk
+      .listSkills?.(currentWorkspace)
+      .then((sks) => {
+        if (!cancelled && Array.isArray(sks)) setAvailableSkills(sks)
+      })
+      .catch(() => {})
     return () => {
       cancelled = true
     }
   }, [currentWorkspace, refreshSignal])
+
+  const handleToggleActiveSkill = useCallback(
+    (skill: SkillItem) => {
+      setActiveSkills((prev) => {
+        const exists = prev.some((s) => s.id === skill.id)
+        if (exists) {
+          showToast(`已卸载 Skill：/${skill.slug}`)
+          return prev.filter((s) => s.id !== skill.id)
+        }
+        showToast(`已装入 Skill：/${skill.slug}（跨引擎通用生效）`)
+        return [...prev, skill]
+      })
+    },
+    [showToast],
+  )
+
+  const handleRespondApproval = useCallback(
+    async (approvalId: string, decision: 'approve' | 'approve_session' | 'deny') => {
+      if (!window.aiDesk?.respondToolApproval) return
+      const res = await window.aiDesk.respondToolApproval(approvalId, decision)
+      if (!res.ok && res.error) {
+        showToast(res.error)
+      }
+    },
+    [showToast],
+  )
 
   const saveAutomations = useCallback((next: AutomationRule[]) => {
     setAutomations(next)
@@ -734,6 +769,21 @@ export default function App() {
               }
               if (event.type === 'rate_limit' && event.rateLimit) {
                 return { ...m, rateLimit: event.rateLimit }
+              }
+              if (event.type === 'approval_request' && event.approval) {
+                const existing = m.approvals || []
+                return {
+                  ...m,
+                  approvals: [...existing, event.approval],
+                }
+              }
+              if (event.type === 'approval_resolved' && event.approvalId && event.decision) {
+                return {
+                  ...m,
+                  approvals: (m.approvals || []).map((a) =>
+                    a.id === event.approvalId ? { ...a, status: event.decision! } : a,
+                  ),
+                }
               }
               if (event.type === 'done') {
                 return {
@@ -1214,6 +1264,7 @@ export default function App() {
       attachments: msgAttachments,
       model: useModel,
       effort: useEffort,
+      skills: activeSkills.map((s) => s.path),
     })
 
     if (!res.ok) {
@@ -2650,6 +2701,7 @@ export default function App() {
                   attachments: atts,
                 })
               }}
+              onRespondApproval={(id, dec) => void handleRespondApproval(id, dec)}
               onInspectTurnCheckpoint={(cpId) => {
                 setFocusCheckpointId(cpId)
                 setStudioTab('review')
@@ -2675,6 +2727,13 @@ export default function App() {
             value={input}
             attachments={attachments}
             workspaceFiles={workspaceFiles}
+            availableSkills={availableSkills}
+            activeSkills={activeSkills}
+            onToggleSkill={handleToggleActiveSkill}
+            onOpenSkillsPanel={() => {
+              setStudioTab('plugins')
+              setStudioOpen(true)
+            }}
             isRunning={isCurrentRunning}
             execMode={arenaMode ? (arenaIsolatedCoding ? 'edit' : 'safe') : activeThread?.mode || 'safe'}
             targetLabel={composerTargetLabel}
@@ -2825,6 +2884,9 @@ export default function App() {
                 isWide={studioWidth >= 560}
                 onToggleWide={() => setStudioWidth((w) => (w >= 560 ? 420 : 620))}
                 messages={activeThread?.messages || []}
+                activeSkills={activeSkills}
+                onToggleActiveSkill={handleToggleActiveSkill}
+                onSkillsLoaded={setAvailableSkills}
                 onJumpToMessage={(msgId) => {
                   setArenaMode(false)
                   setAutomationsMode(false)
@@ -2952,7 +3014,7 @@ export default function App() {
       )}
 
       {toast && (
-        <div className="pointer-events-none fixed bottom-11 left-1/2 z-50 -translate-x-1/2 rounded-full border border-stone-200/90 bg-stone-900/92 px-4 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-md dark:border-zinc-700 dark:bg-zinc-100 dark:text-zinc-900">
+        <div className="pointer-events-none fixed top-14 left-1/2 z-50 -translate-x-1/2 rounded-full border border-stone-200/90 bg-stone-900/92 px-4 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-md dark:border-zinc-700 dark:bg-zinc-100 dark:text-zinc-900">
           {toast}
         </div>
       )}

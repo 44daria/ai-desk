@@ -22,6 +22,18 @@ contextBridge.exposeInMainWorld('aiDesk', {
   testAcpAgent: (agent, cwd) => ipcRenderer.invoke('acp:test', { agent, cwd }),
   runPrompt: (params) => ipcRenderer.invoke('agent:run', params),
   cancelRun: (requestId) => ipcRenderer.invoke('agent:cancel', requestId),
+  respondToolApproval: (approvalId, decision) =>
+    ipcRenderer.invoke('agent:respondApproval', { approvalId, decision }),
+  listSkills: (cwd) => ipcRenderer.invoke('skills:list', cwd),
+  readSkill: (skillPath, cwd) => ipcRenderer.invoke('skills:read', { skillPath, cwd }),
+  saveSkill: (skillPath, content, cwd) =>
+    ipcRenderer.invoke('skills:save', { skillPath, content, cwd }),
+  listAgyPlugins: () => ipcRenderer.invoke('plugins:listAgy'),
+  toggleAgyPlugin: (name, enabled) =>
+    ipcRenderer.invoke('plugins:toggleAgy', { name, enabled }),
+  listAgyMcpServers: () => ipcRenderer.invoke('mcp:listAgy'),
+  toggleAgyMcpServer: (name, enabled) =>
+    ipcRenderer.invoke('mcp:toggleAgy', { name, enabled }),
   runWorkspaceCommand: (cwd, commandLine) =>
     ipcRenderer.invoke('terminal:run', { cwd, commandLine }),
   onStreamEvent: (callback) => {

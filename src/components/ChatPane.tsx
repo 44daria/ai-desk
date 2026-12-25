@@ -59,6 +59,10 @@ interface ChatPaneProps {
   onEditAndResend: (userMsgId: string, newContent: string) => void
   onForkFromMessage: (messageId: string) => void
   onSaveMessageToDraft: (messageId: string) => void
+  onRespondApproval?: (
+    approvalId: string,
+    decision: 'approve' | 'approve_session' | 'deny',
+  ) => void
   onInspectTurnCheckpoint: (checkpointId: string) => void
   onRewindTurnCheckpoint: (checkpointId: string) => void
 }
@@ -160,6 +164,7 @@ export function ChatPane({
   onEditAndResend,
   onForkFromMessage,
   onSaveMessageToDraft,
+  onRespondApproval,
   onInspectTurnCheckpoint,
   onRewindTurnCheckpoint,
 }: ChatPaneProps) {
@@ -698,6 +703,98 @@ export function ChatPane({
                     <div className="min-w-0 pl-4">
                       {msg.steps && msg.steps.length > 0 && (
                         <StepsAccordion steps={msg.steps} />
+                      )}
+
+                      {/* 交互式工具审批卡片（受控可写模式下写文件/跑命令前由用户确认 允许 / 本轮全部允许 / 拒绝） */}
+                      {msg.approvals && msg.approvals.length > 0 && (
+                        <div className="mb-3 space-y-2">
+                          {msg.approvals.map((appr) => {
+                            const isPending = appr.status === 'pending'
+                            return (
+                              <div
+                                key={appr.id}
+                                className={`rounded-xl border p-3 text-xs ${
+                                  isPending
+                                    ? 'border-amber-300 bg-amber-50/75 dark:border-amber-500/40 dark:bg-amber-950/25'
+                                    : appr.status === 'deny'
+                                      ? 'border-rose-200 bg-rose-50/50 dark:border-rose-500/30 dark:bg-rose-950/20'
+                                      : 'border-emerald-200 bg-emerald-50/50 dark:border-emerald-500/30 dark:bg-emerald-950/20'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5 font-semibold text-stone-900 dark:text-zinc-100">
+                                    <ShieldAlert
+                                      className={`h-4 w-4 ${
+                                        isPending
+                                          ? 'text-amber-600'
+                                          : appr.status === 'deny'
+                                            ? 'text-rose-500'
+                                            : 'text-emerald-600'
+                                      }`}
+                                    />
+                                    <span>请求工具授权：{appr.toolName}</span>
+                                    <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-normal text-stone-500 dark:bg-zinc-900 dark:text-zinc-400">
+                                      {appr.risk === 'exec' ? '终端命令' : '文件写入'}
+                                    </span>
+                                  </div>
+                                  {!isPending && (
+                                    <span
+                                      className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                                        appr.status === 'deny'
+                                          ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                                          : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                                      }`}
+                                    >
+                                      {appr.status === 'deny'
+                                        ? '✕ 已拒绝'
+                                        : appr.status === 'approve_session'
+                                          ? '✓ 已允许（本轮自动放行）'
+                                          : '✓ 已允许'}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="mt-1.5 text-stone-700 dark:text-zinc-200">
+                                  {appr.summary}
+                                </div>
+
+                                {appr.argsPreview && (
+                                  <pre className="mt-2 max-h-36 overflow-auto rounded-lg bg-white/90 p-2 font-mono text-[11px] text-stone-700 ring-1 ring-stone-200/80 dark:bg-zinc-950 dark:text-zinc-300 dark:ring-zinc-800">
+                                    {appr.argsPreview}
+                                  </pre>
+                                )}
+
+                                {isPending && onRespondApproval && (
+                                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => onRespondApproval(appr.id, 'approve')}
+                                      className="rounded-lg bg-emerald-600 px-3 py-1 font-medium text-white transition hover:bg-emerald-700"
+                                    >
+                                      允许本次
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onRespondApproval(appr.id, 'approve_session')
+                                      }
+                                      className="rounded-lg border border-emerald-300 bg-white px-3 py-1 font-medium text-emerald-700 transition hover:bg-emerald-50 dark:border-emerald-500/40 dark:bg-zinc-900 dark:text-emerald-300"
+                                    >
+                                      本轮全部允许
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onRespondApproval(appr.id, 'deny')}
+                                      className="rounded-lg border border-rose-200 bg-white px-3 py-1 font-medium text-rose-600 transition hover:bg-rose-50 dark:border-rose-500/30 dark:bg-zinc-900 dark:text-rose-300"
+                                    >
+                                      拒绝
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
                       )}
 
                       {msg.content ? (

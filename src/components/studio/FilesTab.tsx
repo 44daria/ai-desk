@@ -234,7 +234,17 @@ export function FilesTab({
       <div className="flex min-h-0 flex-1 flex-col divide-y divide-stone-200/80 overflow-hidden dark:divide-zinc-800">
         <div className={`${selectedFile ? 'h-48' : 'flex-1'} shrink-0 overflow-y-auto p-2`}>
           {filtered.length === 0 ? (
-            <div className="py-8 text-center text-xs text-stone-400">暂无匹配文件</div>
+            <div className="px-4 py-10 text-center text-xs leading-relaxed text-stone-400">
+              {entries.length === 0 ? (
+                <>
+                  当前目录（<code className="font-mono">{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</code>）为空。
+                  <br />
+                  可点击顶部目录按钮切换到代码项目，或使用「存草稿」写入此目录。
+                </>
+              ) : (
+                '暂无匹配文件'
+              )}
+            </div>
           ) : (
             <div className="space-y-0.5">
               {filtered.map((entry) => {

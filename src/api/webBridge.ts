@@ -126,10 +126,7 @@ export function ensureWebBridge() {
       const r = await apiPost<{ ok: boolean }>('/api/acp', list)
       return r.ok
     },
-    testAcpAgent: async () => ({
-      ok: false,
-      error: '请在 Electron 桌面端窗口中测试自定义 ACP 智能体',
-    }),
+    testAcpAgent: (agent, cwd) => apiPost('/api/acp/test', { agent, cwd }),
     runPrompt: (params) => {
       connectSse()
       return apiPost('/api/agent/run', params)
@@ -138,6 +135,20 @@ export function ensureWebBridge() {
       const r = await apiPost<{ ok: boolean }>('/api/agent/cancel', { requestId })
       return r.ok
     },
+    respondToolApproval: (approvalId, decision) =>
+      apiPost('/api/agent/approval', { approvalId, decision }),
+    listSkills: (cwd = '') =>
+      apiGet(`/api/skills/list?cwd=${encodeURIComponent(cwd)}`),
+    readSkill: (skillPath, cwd = '') =>
+      apiPost('/api/skills/read', { skillPath, cwd }),
+    saveSkill: (skillPath, content, cwd = '') =>
+      apiPost('/api/skills/save', { skillPath, content, cwd }),
+    listAgyPlugins: () => apiGet('/api/plugins/agy'),
+    toggleAgyPlugin: (name, enabled) =>
+      apiPost('/api/plugins/agy/toggle', { name, enabled }),
+    listAgyMcpServers: () => apiGet('/api/mcp/agy'),
+    toggleAgyMcpServer: (name, enabled) =>
+      apiPost('/api/mcp/agy/toggle', { name, enabled }),
     runWorkspaceCommand: (cwd, commandLine) =>
       apiPost('/api/terminal/run', { cwd, commandLine }),
     onStreamEvent: (callback) => {
@@ -161,11 +172,9 @@ export function ensureWebBridge() {
 
     saveAttachmentDataUrl: (payload) => apiPost('/api/attachments/upload', payload),
     pickAttachments: () => pickBrowserFiles(),
-    attachLocalFile: async () => {
-      throw new Error('浏览器模式请使用拖拽或点击上传多模态文件')
-    },
-    listCaptureSources: async () => [],
-    captureScreen: async () => null,
+    attachLocalFile: (absPath) => apiPost('/api/attachments/fromPath', { absPath }),
+    listCaptureSources: () => apiGet('/api/capture/sources'),
+    captureScreen: () => apiPost('/api/capture/screen', {}),
 
     getDefaultWorkspace: async () => {
       const r = await apiGet<{ cwd: string }>('/api/workspace/default')
@@ -180,17 +189,15 @@ export function ensureWebBridge() {
     saveWorkspaceFile: (cwd, relPath, content) =>
       apiPost('/api/workspace/save', { cwd, relPath, content }),
     getGitStatus: (cwd) => apiGet(`/api/git/status?cwd=${encodeURIComponent(cwd)}`),
-    getGitDiff: async () => ({ isGitRepo: false, diff: '' }),
-    stageGitFiles: (cwd) => apiGet(`/api/git/status?cwd=${encodeURIComponent(cwd)}`),
-    unstageGitFiles: (cwd) => apiGet(`/api/git/status?cwd=${encodeURIComponent(cwd)}`),
-    discardGitFile: (cwd) => apiGet(`/api/git/status?cwd=${encodeURIComponent(cwd)}`),
-    commitGitChanges: async () => {
-      throw new Error('Git 提交请在桌面窗口中使用')
-    },
-    createGitWorktree: async () => {
-      throw new Error('Worktree 请在桌面窗口中使用')
-    },
-    removeGitWorktree: async () => [],
+    getGitDiff: (cwd, relPath) => apiPost('/api/git/diff', { cwd, relPath }),
+    stageGitFiles: (cwd, relPaths) => apiPost('/api/git/stage', { cwd, relPaths }),
+    unstageGitFiles: (cwd, relPaths) => apiPost('/api/git/unstage', { cwd, relPaths }),
+    discardGitFile: (cwd, relPath) => apiPost('/api/git/discard', { cwd, relPath }),
+    commitGitChanges: (cwd, message) => apiPost('/api/git/commit', { cwd, message }),
+    createGitWorktree: (cwd, branchName) =>
+      apiPost('/api/git/worktree/create', { cwd, branchName }),
+    removeGitWorktree: (cwd, worktreePath) =>
+      apiPost('/api/git/worktree/remove', { cwd, worktreePath }),
     prepareArenaIsolatedWorkspace: async (baseCwd) => ({
       cwd: baseCwd,
       isWorktree: false,
@@ -201,33 +208,17 @@ export function ensureWebBridge() {
     cleanupArenaIsolatedWorkspace: async () => ({ ok: true }),
     inspectGovernance: (cwd) =>
       apiGet(`/api/governance/inspect?cwd=${encodeURIComponent(cwd)}`),
-    saveRuleFile: async () => ({ ok: false, path: '' }),
+    saveRuleFile: (cwd, fileName, content) =>
+      apiPost('/api/governance/saveRule', { cwd, fileName, content }),
 
-    createCheckpoint: async () => ({
-      id: `web-${Date.now()}`,
-      label: 'Web Mode',
-      agentId: 'gemini',
-      createdAt: Date.now(),
-      fileCount: 0,
-    }),
+    createCheckpoint: (cwd, label, agentId) =>
+      apiPost('/api/checkpoints/create', { cwd, label, agentId }),
     listCheckpoints: (cwd) =>
       apiGet(`/api/checkpoints/list?cwd=${encodeURIComponent(cwd)}`),
-    diffCheckpoint: async () => ({
-      checkpoint: {
-        id: '',
-        label: '',
-        agentId: 'gemini',
-        createdAt: Date.now(),
-        fileCount: 0,
-      },
-      changes: [],
-    }),
-    restoreCheckpoint: async () => ({
-      ok: false,
-      restoredCount: 0,
-      removedCount: 0,
-      targetLabel: '',
-    }),
+    diffCheckpoint: (cwd, checkpointId) =>
+      apiPost('/api/checkpoints/diff', { cwd, checkpointId }),
+    restoreCheckpoint: (cwd, checkpointId) =>
+      apiPost('/api/checkpoints/restore', { cwd, checkpointId }),
 
     setAlwaysOnTop: async () => false,
     notifyDesktop: async () => false,

@@ -10,6 +10,9 @@ const cliRunner = require('./cliRunner.cjs')
 const geminiApi = require('./geminiApi.cjs')
 const quotaEngine = require('./quotaEngine.cjs')
 const draftsEngine = require('./draftsEngine.cjs')
+const skillsEngine = require('./skillsEngine.cjs')
+const toolApproval = require('./toolApproval.cjs')
+const screenCapture = require('./screenCapture.cjs')
 const workspaceEngine = require('./workspaceEngine.cjs')
 const checkpointEngine = require('./checkpointEngine.cjs')
 const { isPathSameOrInside, isSafeExistingLocalPath } = require('./pathSafety.cjs')
@@ -322,6 +325,71 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     return true
   }
 
+  if (pathname === '/api/agent/approval' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, toolApproval.respondToolApproval(body.approvalId, body.decision))
+    return true
+  }
+
+  // 4b. 本机全技能库 (Skills) + AGY 官方插件/MCP 真机实时开关
+  if (pathname === '/api/skills/list' && method === 'GET') {
+    const cwd = parsedUrl.searchParams.get('cwd') || ''
+    sendJson(res, 200, skillsEngine.listAllSkills(cwd))
+    return true
+  }
+
+  if (pathname === '/api/skills/read' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, skillsEngine.readSkillContent(body.skillPath, body.cwd || ''))
+    return true
+  }
+
+  if (pathname === '/api/skills/save' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, skillsEngine.saveSkillContent(body.skillPath, body.content, body.cwd || ''))
+    return true
+  }
+
+  if (pathname === '/api/plugins/agy' && method === 'GET') {
+    sendJson(res, 200, await skillsEngine.listAgyPlugins())
+    return true
+  }
+
+  if (pathname === '/api/plugins/agy/toggle' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await skillsEngine.toggleAgyPlugin(body.name, Boolean(body.enabled)))
+    return true
+  }
+
+  if (pathname === '/api/mcp/agy' && method === 'GET') {
+    sendJson(res, 200, await skillsEngine.listAgyMcpServers())
+    return true
+  }
+
+  if (pathname === '/api/mcp/agy/toggle' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await skillsEngine.toggleAgyMcpServer(body.name, Boolean(body.enabled)))
+    return true
+  }
+
+  if (pathname === '/api/acp/test' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await cliRunner.testAcpAgent(body.agent, body.cwd || draftsEngine.getDefaultDraftsDir()))
+    return true
+  }
+
+  // 4c. 跨平台真机屏幕截取（让 Web 浏览器模式点击「截屏/标注」也能直接拿到真实高清整屏画面！）
+  if (pathname === '/api/capture/sources' && method === 'GET') {
+    sendJson(res, 200, await screenCapture.listNativeCaptureSources())
+    return true
+  }
+
+  if (pathname === '/api/capture/screen' && method === 'POST') {
+    const att = await screenCapture.captureAndSaveNativeScreen()
+    sendJson(res, 200, att ? rewriteAttachmentAssetUrl(att) : null)
+    return true
+  }
+
   // 5. 会话、模板、ACP 持久化
   if (pathname === '/api/threads' && method === 'GET') {
     const threads = store.loadThreads().map((th) => ({
@@ -375,6 +443,13 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
       name: body.name || `upload-${Date.now()}.png`,
       mimeType: body.mimeType,
     })
+    sendJson(res, 200, rewriteAttachmentAssetUrl(att))
+    return true
+  }
+
+  if (pathname === '/api/attachments/fromPath' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const att = store.inspectLocalFileAsAttachment(body.absPath)
     sendJson(res, 200, rewriteAttachmentAssetUrl(att))
     return true
   }
@@ -442,15 +517,81 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     return true
   }
 
+  if (pathname === '/api/git/diff' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await workspaceEngine.getGitDiff(body.cwd, body.relPath))
+    return true
+  }
+
+  if (pathname === '/api/git/stage' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await workspaceEngine.stageGitFiles(body.cwd, body.relPaths))
+    return true
+  }
+
+  if (pathname === '/api/git/unstage' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await workspaceEngine.unstageGitFiles(body.cwd, body.relPaths))
+    return true
+  }
+
+  if (pathname === '/api/git/discard' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await workspaceEngine.discardGitFile(body.cwd, body.relPath))
+    return true
+  }
+
+  if (pathname === '/api/git/commit' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await workspaceEngine.commitGitChanges(body.cwd, body.message))
+    return true
+  }
+
+  if (pathname === '/api/git/worktree/create' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await workspaceEngine.createGitWorktree(body.cwd, body.branchName))
+    return true
+  }
+
+  if (pathname === '/api/git/worktree/remove' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await workspaceEngine.removeGitWorktree(body.cwd, body.worktreePath))
+    return true
+  }
+
   if (pathname === '/api/checkpoints/list' && method === 'GET') {
     const cwd = parsedUrl.searchParams.get('cwd') || ''
     sendJson(res, 200, await checkpointEngine.listCheckpoints(cwd))
     return true
   }
 
+  if (pathname === '/api/checkpoints/create' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await checkpointEngine.createCheckpoint(body.cwd, body.label, body.agentId))
+    return true
+  }
+
+  if (pathname === '/api/checkpoints/diff' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await checkpointEngine.diffCheckpoint(body.cwd, body.checkpointId))
+    return true
+  }
+
+  if (pathname === '/api/checkpoints/restore' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await checkpointEngine.restoreCheckpoint(body.cwd, body.checkpointId))
+    return true
+  }
+
   if (pathname === '/api/governance/inspect' && method === 'GET') {
     const cwd = parsedUrl.searchParams.get('cwd') || ''
     sendJson(res, 200, await workspaceEngine.inspectGovernance(cwd))
+    return true
+  }
+
+  if (pathname === '/api/governance/saveRule' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await workspaceEngine.saveRuleFile(body.cwd, body.fileName, body.content))
     return true
   }
 

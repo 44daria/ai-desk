@@ -20,6 +20,9 @@ const store = require('./store.cjs')
 const cliRunner = require('./cliRunner.cjs')
 const quotaEngine = require('./quotaEngine.cjs')
 const draftsEngine = require('./draftsEngine.cjs')
+const skillsEngine = require('./skillsEngine.cjs')
+const toolApproval = require('./toolApproval.cjs')
+const screenCapture = require('./screenCapture.cjs')
 const localServer = require('./localServer.cjs')
 const workspaceEngine = require('./workspaceEngine.cjs')
 const checkpointEngine = require('./checkpointEngine.cjs')
@@ -210,6 +213,24 @@ ipcMain.handle('agent:run', async (_e, params) => {
 ipcMain.handle('agent:cancel', async (_e, requestId) =>
   cliRunner.cancelRun(requestId),
 )
+ipcMain.handle('agent:respondApproval', async (_e, { approvalId, decision }) =>
+  toolApproval.respondToolApproval(approvalId, decision),
+)
+ipcMain.handle('skills:list', async (_e, cwd) => skillsEngine.listAllSkills(cwd || ''))
+ipcMain.handle('skills:read', async (_e, { skillPath, cwd }) =>
+  skillsEngine.readSkillContent(skillPath, cwd || ''),
+)
+ipcMain.handle('skills:save', async (_e, { skillPath, content, cwd }) =>
+  skillsEngine.saveSkillContent(skillPath, content, cwd || ''),
+)
+ipcMain.handle('plugins:listAgy', async () => skillsEngine.listAgyPlugins())
+ipcMain.handle('plugins:toggleAgy', async (_e, { name, enabled }) =>
+  skillsEngine.toggleAgyPlugin(name, Boolean(enabled)),
+)
+ipcMain.handle('mcp:listAgy', async () => skillsEngine.listAgyMcpServers())
+ipcMain.handle('mcp:toggleAgy', async (_e, { name, enabled }) =>
+  skillsEngine.toggleAgyMcpServer(name, Boolean(enabled)),
+)
 ipcMain.handle('terminal:run', async (_e, { cwd, commandLine }) =>
   cliRunner.runWorkspaceShellCommand(cwd, commandLine),
 )
@@ -265,20 +286,26 @@ ipcMain.handle('attachments:pick', async () => {
 })
 
 ipcMain.handle('attachments:listCaptureSources', async () => {
-  const sources = await desktopCapturer.getSources({
-    types: ['screen', 'window'],
-    thumbnailSize: { width: 1280, height: 720 },
-    fetchWindowIcons: false,
-  })
-  return sources
-    .filter((s) => !s.name.includes('AI Desk'))
-    .slice(0, 16)
-    .map((s) => ({
-      id: s.id,
-      name: s.name,
-      kind: s.id.startsWith('screen:') ? 'screen' : 'window',
-      thumbnailDataUrl: s.thumbnail.toDataURL(),
-    }))
+  try {
+    const sources = await desktopCapturer.getSources({
+      types: ['screen', 'window'],
+      thumbnailSize: { width: 1280, height: 720 },
+      fetchWindowIcons: false,
+    })
+    const mapped = sources
+      .filter((s) => !s.name.includes('AI Desk'))
+      .slice(0, 16)
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        kind: s.id.startsWith('screen:') ? 'screen' : 'window',
+        thumbnailDataUrl: s.thumbnail.toDataURL(),
+      }))
+    if (mapped.length > 0) return mapped
+  } catch {
+    // fallback below
+  }
+  return screenCapture.listNativeCaptureSources()
 })
 
 ipcMain.handle('attachments:captureScreen', async () => {
@@ -549,18 +576,7 @@ app.whenReady().then(async () => {
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      // macOS 必须注册标准应用菜单，否则输入框内 Cmd+C / Cmd+V / Cmd+A / Cmd+Z 快捷键无法生效
-  if (process.platform === 'darwin') {
-    const template = [
-      { role: 'appMenu' },
-      { role: 'editMenu' },
-      { role: 'viewMenu' },
-      { role: 'windowMenu' },
-    ]
-    Menu.setApplicationMenu(Menu.buildFromTemplate(template))
-  }
-
-  createWindow()
+      createWindow()
     }
   })
 })

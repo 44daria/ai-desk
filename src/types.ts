@@ -131,6 +131,46 @@ export interface TurnCheckpointRef {
   changedPaths: string[]
 }
 
+export interface ToolApprovalRequest {
+  id: string
+  requestId: string
+  toolName: string
+  summary: string
+  argsPreview: string
+  risk: 'write' | 'exec'
+  status: 'pending' | 'approve' | 'approve_session' | 'deny'
+  createdAt: number
+}
+
+export interface SkillItem {
+  id: string
+  slug: string
+  name: string
+  description: string
+  source: string
+  scope: 'workspace' | 'agy' | 'shared' | 'codex' | 'claude' | 'plugin' | string
+  pluginName: string | null
+  path: string
+  dir: string
+  size: number
+}
+
+export interface AgyPluginItem {
+  name: string
+  enabled: boolean
+  version: string | null
+  source: string
+  components: string
+}
+
+export interface AgyMcpServerItem {
+  name: string
+  type: string
+  enabled: boolean
+  status: string
+  command: string
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant' | 'system_handoff'
@@ -138,6 +178,7 @@ export interface ChatMessage {
   content: string
   attachments?: AttachmentItem[]
   steps?: ActivityStep[]
+  approvals?: ToolApprovalRequest[]
   status?: 'streaming' | 'done' | 'error' | 'stopped'
   errorText?: string
   rateLimit?: RateLimitInfo | null
@@ -320,9 +361,22 @@ export interface GovernanceInfo {
 export interface StreamEvent {
   requestId: string
   agentId: AgentId
-  type: 'delta' | 'step' | 'session' | 'usage' | 'raw' | 'rate_limit' | 'done' | 'error'
+  type:
+    | 'delta'
+    | 'step'
+    | 'session'
+    | 'usage'
+    | 'raw'
+    | 'rate_limit'
+    | 'approval_request'
+    | 'approval_resolved'
+    | 'done'
+    | 'error'
   text?: string
   step?: ActivityStep
+  approval?: ToolApprovalRequest
+  approvalId?: string
+  decision?: 'approve' | 'approve_session' | 'deny'
   sessionId?: string
   usage?: TokenUsage
   rateLimit?: RateLimitInfo | null
@@ -426,8 +480,50 @@ export interface AiDeskBridge {
     attachments?: AttachmentItem[]
     model?: string | null
     effort?: string | null
+    skills?: string[]
+    extraDirs?: string[]
   }) => Promise<{ ok: boolean; error?: string }>
   cancelRun: (requestId: string) => Promise<boolean>
+  respondToolApproval?: (
+    approvalId: string,
+    decision: 'approve' | 'approve_session' | 'deny',
+  ) => Promise<{ ok: boolean; decision?: string; error?: string }>
+  listSkills?: (cwd?: string) => Promise<SkillItem[]>
+  readSkill?: (
+    skillPath: string,
+    cwd?: string,
+  ) => Promise<{ path: string; content: string; size: number }>
+  saveSkill?: (
+    skillPath: string,
+    content: string,
+    cwd?: string,
+  ) => Promise<{ ok: boolean; path: string }>
+  listAgyPlugins?: () => Promise<{
+    available: boolean
+    error?: string
+    plugins: AgyPluginItem[]
+  }>
+  toggleAgyPlugin?: (
+    name: string,
+    enabled: boolean,
+  ) => Promise<{
+    ok: boolean
+    message: string
+    list: { available: boolean; plugins: AgyPluginItem[] }
+  }>
+  listAgyMcpServers?: () => Promise<{
+    available: boolean
+    error?: string
+    servers: AgyMcpServerItem[]
+  }>
+  toggleAgyMcpServer?: (
+    name: string,
+    enabled: boolean,
+  ) => Promise<{
+    ok: boolean
+    message: string
+    list: { available: boolean; servers: AgyMcpServerItem[] }
+  }>
   runWorkspaceCommand: (cwd: string, commandLine: string) => Promise<ShellCommandResult>
   onStreamEvent: (callback: (event: StreamEvent) => void) => () => void
 

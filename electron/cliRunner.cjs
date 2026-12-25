@@ -582,10 +582,15 @@ function buildSpawnSpec({
   attachments,
   model,
   effort,
+  skillsBundle = '',
+  extraDirs = [],
 }) {
+  const promptWithSkills = skillsBundle
+    ? `${skillsBundle}\n\n---\n\n[User Request]\n${prompt}`
+    : prompt
   const { finalPrompt, imagePaths } = buildMultimodalPrompt(
     agentId,
-    prompt,
+    promptWithSkills,
     attachments,
   )
 
@@ -594,6 +599,13 @@ function buildSpawnSpec({
       mode === 'auto' ? 'auto' : mode === 'edit' ? 'accept-edits' : 'plan'
     const { argPrompt, tempFile } = guardLargeArgPrompt(finalPrompt)
     const args = ['--output-format', 'stream-json', '--mode', agyMode]
+    if (Array.isArray(extraDirs)) {
+      for (const dir of extraDirs) {
+        if (dir && fs.existsSync(dir)) {
+          args.push('--add-dir', dir)
+        }
+      }
+    }
     if (model && model !== 'default') {
       args.push('--model', model)
     }
@@ -1074,10 +1086,22 @@ async function startRun(
     attachments = [],
     model = null,
     effort = null,
+    skills = [],
+    extraDirs = [],
   },
   onEvent,
 ) {
-  // Gemini 优先走本机环境变量 GEMINI_API_KEY 直连官方多模态 REST SSE 接口（替代停用的个人 Gemini CLI）
+  let skillsBundle = ''
+  if (Array.isArray(skills) && skills.length > 0) {
+    try {
+      const skillsEngine = require('./skillsEngine.cjs')
+      skillsBundle = skillsEngine.buildSkillsPromptBundle(skills, cwd || '')
+    } catch {
+      // ignore
+    }
+  }
+
+  // Gemini 优先走本机环境变量 GEMINI_API_KEY 直连官方多模态 Agent（支持完整工具调用 + 审批卡片 + 跨引擎 Skill 注入！）
   if (agentId === 'gemini' && geminiApi.hasGeminiApiKey()) {
     const abortController = new AbortController()
     const apiState = {
@@ -1092,6 +1116,11 @@ async function startRun(
         {
           requestId,
           prompt,
+          cwd,
+          mode,
+          extraDirs,
+          skillsBundle,
+          enableTools: true,
           model,
           effort,
           sessionId,
@@ -1160,6 +1189,8 @@ async function startRun(
       attachments,
       model,
       effort,
+      skillsBundle,
+      extraDirs,
     })
   } catch (err) {
     return { ok: false, error: err.message }
@@ -1742,6 +1773,12 @@ function cancelRun(requestId) {
   const entry = activeRuns.get(requestId)
   if (!entry) return false
   entry.cancelled = true
+  try {
+    const toolApproval = require('./toolApproval.cjs')
+    toolApproval.clearRequestApprovals(requestId)
+  } catch {
+    // ignore
+  }
   if (entry.abortController) {
     try {
       entry.abortController.abort()
