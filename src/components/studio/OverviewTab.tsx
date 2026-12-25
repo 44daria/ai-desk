@@ -9,8 +9,11 @@ import {
   ListChecks,
   Sparkles,
   Loader2,
+  MessageSquare,
+  Save,
+  Gauge,
 } from 'lucide-react'
-import type { DrawerTab } from '../../types'
+import type { ChatMessage, DrawerTab } from '../../types'
 
 interface OverviewTabProps {
   workspace: string
@@ -23,13 +26,17 @@ interface OverviewTabProps {
   runningSubagentCount: number
   taskCount: number
   runningTaskCount: number
+  messages?: ChatMessage[]
   onSelectTab: (tab: DrawerTab) => void
+  onJumpToMessage?: (msgId: string) => void
+  onSaveDraft?: () => void
+  onOpenQuota?: () => void
 }
 
 /**
- * 极简「概览」辅助面板卡片（精准呼应 Antigravity 2.0 右侧辅助栏结构：
- * 审查 / 文件 / 终端 / 浏览器 / 插件 > / 子智能体 [N] / 后台任务 [N]）
- * 兼顾浅色暖白 Craft 美学与深色高级质感
+ * 满高固定「概览」辅助面板（精准对标截图三结构 + 会话大纲快速跳转）：
+ * 审查 / 文件 / 终端 / 浏览器 / 插件 > / 子智能体 [N] / 后台任务 [N]
+ * 无论主对话文本多长，本面板始终独立锁定全屏高度并自带平滑内滚动
  */
 export function OverviewTab({
   workspace,
@@ -42,10 +49,16 @@ export function OverviewTab({
   runningSubagentCount,
   taskCount,
   runningTaskCount,
+  messages = [],
   onSelectTab,
+  onJumpToMessage,
+  onSaveDraft,
+  onOpenQuota,
 }: OverviewTabProps) {
   const folderShort =
     workspace.split(/[\\/]/).filter(Boolean).pop() || workspace || '未选择目录'
+
+  const userTurns = messages.filter((m) => m.role === 'user' && m.content.trim())
 
   const mainRows: Array<{
     tab: DrawerTab
@@ -101,9 +114,9 @@ export function OverviewTab({
   ]
 
   return (
-    <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto p-3.5">
-      {/* 核心「概览」浮层卡片（对齐用户截图交互结构） */}
-      <div className="overflow-hidden rounded-2xl border border-stone-200/90 bg-white shadow-xs dark:border-zinc-800 dark:bg-[#18181B]">
+    <div className="scroll-smooth-pane flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain p-3">
+      {/* 核心「概览」浮层卡片（100% 呼应截图三视觉结构） */}
+      <div className="shrink-0 overflow-hidden rounded-2xl border border-stone-200/90 bg-white shadow-xs dark:border-zinc-800 dark:bg-[#18181B]">
         <div className="flex items-center justify-between border-b border-stone-100 px-4 py-2.5 dark:border-zinc-800/90">
           <span className="text-xs font-semibold text-stone-500 dark:text-zinc-400">
             概览
@@ -123,15 +136,15 @@ export function OverviewTab({
                 key={row.tab}
                 type="button"
                 onClick={() => onSelectTab(row.tab)}
-                className="group flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left transition hover:bg-stone-100/90 dark:hover:bg-zinc-800/80"
+                className="group flex w-full items-center justify-between rounded-xl px-3 py-2 text-left transition hover:bg-stone-100/90 dark:hover:bg-zinc-800/80"
               >
                 <div className="flex min-w-0 items-center gap-3">
                   <Icon className="h-4 w-4 shrink-0 text-stone-500 transition group-hover:text-stone-900 dark:text-zinc-400 dark:group-hover:text-zinc-100" />
                   <div className="min-w-0">
-                    <div className="text-[13.5px] font-medium text-stone-800 dark:text-zinc-100">
+                    <div className="text-[13px] font-medium text-stone-800 dark:text-zinc-100">
                       {row.label}
                     </div>
-                    <div className="truncate text-[11px] text-stone-400 dark:text-zinc-500">
+                    <div className="truncate text-[10.5px] text-stone-400 dark:text-zinc-500">
                       {row.hint}
                     </div>
                   </div>
@@ -157,11 +170,11 @@ export function OverviewTab({
           <button
             type="button"
             onClick={() => onSelectTab('subagents')}
-            className="group flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left transition hover:bg-stone-100/90 dark:hover:bg-zinc-800/80"
+            className="group flex w-full items-center justify-between rounded-xl px-3 py-2 text-left transition hover:bg-stone-100/90 dark:hover:bg-zinc-800/80"
           >
             <div className="flex items-center gap-2.5">
               <Bot className="h-4 w-4 text-indigo-500" />
-              <span className="text-[13.5px] font-medium text-stone-800 dark:text-zinc-100">
+              <span className="text-[13px] font-medium text-stone-800 dark:text-zinc-100">
                 子智能体
               </span>
               <span className="inline-flex items-center justify-center rounded-full bg-stone-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-stone-700 dark:bg-zinc-800 dark:text-zinc-200">
@@ -183,11 +196,11 @@ export function OverviewTab({
           <button
             type="button"
             onClick={() => onSelectTab('tasks')}
-            className="group flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left transition hover:bg-stone-100/90 dark:hover:bg-zinc-800/80"
+            className="group flex w-full items-center justify-between rounded-xl px-3 py-2 text-left transition hover:bg-stone-100/90 dark:hover:bg-zinc-800/80"
           >
             <div className="flex items-center gap-2.5">
               <ListChecks className="h-4 w-4 text-emerald-500" />
-              <span className="text-[13.5px] font-medium text-stone-800 dark:text-zinc-100">
+              <span className="text-[13px] font-medium text-stone-800 dark:text-zinc-100">
                 后台任务
               </span>
               <span className="inline-flex items-center justify-center rounded-full bg-stone-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-stone-700 dark:bg-zinc-800 dark:text-zinc-200">
@@ -205,10 +218,58 @@ export function OverviewTab({
         </div>
       </div>
 
-      {/* 极简说明卡 */}
-      <div className="rounded-xl border border-stone-200/70 bg-white/70 p-3 text-[11.5px] leading-relaxed text-stone-500 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
-        任意时间点右上角图标或 <kbd className="rounded bg-stone-100 px-1 py-0.5 font-mono text-[10px] dark:bg-zinc-800">Ctrl+B</kbd> 收起/展开辅助工作台。
-        点击「子智能体」可随时在后台并行派遣只读帮手，点击「浏览器」可直连本地开发服并一键截屏给 AI。
+      {/* 超越 AGY 的当前会话大纲目录：长对话一键跳到任意一轮提问 */}
+      {userTurns.length > 0 && onJumpToMessage && (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-stone-200/80 bg-white dark:border-zinc-800 dark:bg-[#18181B]">
+          <div className="flex shrink-0 items-center justify-between border-b border-stone-100 px-3.5 py-2 dark:border-zinc-800">
+            <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-stone-600 dark:text-zinc-300">
+              <MessageSquare className="h-3.5 w-3.5 text-indigo-500" />
+              本对话大纲（{userTurns.length} 轮）
+            </span>
+            <span className="text-[10px] text-stone-400">点击直达</span>
+          </div>
+          <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5">
+            {userTurns.map((m, idx) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => onJumpToMessage(m.id)}
+                className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              >
+                <span className="mt-0.5 shrink-0 font-mono text-[10px] text-stone-400">
+                  #{idx + 1}
+                </span>
+                <span className="line-clamp-2 break-words leading-snug">
+                  {m.content.replace(/\s+/g, ' ').slice(0, 72)}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 底部快捷动作条 */}
+      <div className="mt-auto grid shrink-0 grid-cols-2 gap-2">
+        {onSaveDraft && (
+          <button
+            type="button"
+            onClick={onSaveDraft}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-200/90 bg-white px-3 py-2 text-xs font-medium text-emerald-700 transition hover:bg-emerald-50 dark:border-emerald-500/30 dark:bg-zinc-900 dark:text-emerald-300"
+          >
+            <Save className="h-3.5 w-3.5" />
+            存草稿 (Ctrl+S)
+          </button>
+        )}
+        {onOpenQuota && (
+          <button
+            type="button"
+            onClick={onOpenQuota}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-200/90 bg-white px-3 py-2 text-xs font-medium text-stone-700 transition hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+          >
+            <Gauge className="h-3.5 w-3.5 text-indigo-500" />
+            订阅额度全景
+          </button>
+        )}
       </div>
     </div>
   )

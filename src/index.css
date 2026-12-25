@@ -9,8 +9,10 @@
   body,
   #root {
     height: 100%;
+    width: 100%;
     margin: 0;
     padding: 0;
+    overflow: hidden;
     font-family:
       -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable",
       "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -28,10 +30,10 @@
   }
 }
 
-/* 极简细腻滚动条（Craft Docs / Apple 风格） */
+/* 清晰可拖拽滚动条（Craft Docs / Apple 风格，长文本轻松滚动） */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
@@ -39,12 +41,32 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(120, 113, 108, 0.22);
+  background: rgba(120, 113, 108, 0.28);
   border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(120, 113, 108, 0.42);
+  background: rgba(120, 113, 108, 0.56);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(161, 161, 170, 0.28);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(161, 161, 170, 0.52);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.scroll-smooth-pane {
+  scrollbar-gutter: stable;
 }
 
 /* Notion / Craft 级正文排版 */

@@ -100,14 +100,24 @@ export function StatusHud({
           const info = agentsHealth[agent.id]
           const qInfo = quotasByAgent[agent.id]
           const isActive = activeAgent === agent.id
+          const hasLiveQuotaOk =
+            qInfo?.status === 'ok' &&
+            typeof qInfo.headlinePercent === 'number' &&
+            qInfo.headlinePercent > 0
+          const isHealthLimited =
+            Boolean(info?.rateLimited) &&
+            Boolean(info?.resetAt && info.resetAt > Date.now())
           const isLimited =
-            Boolean(info?.rateLimited) || qInfo?.status === 'limited'
+            qInfo?.status === 'limited' || (!hasLiveQuotaOk && isHealthLimited)
           const isAvailable = Boolean(info?.available)
           const pct =
             typeof qInfo?.headlinePercent === 'number'
               ? qInfo.headlinePercent
               : null
-          const resetAt = qInfo?.headlineResetAt || info?.resetAt || null
+          const resetAt =
+            qInfo?.status === 'limited'
+              ? qInfo.headlineResetAt || info?.resetAt || null
+              : info?.resetAt || null
 
           return (
             <div key={agent.id} className="relative">

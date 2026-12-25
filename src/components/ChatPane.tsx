@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   Copy,
@@ -7,6 +7,7 @@ import {
   Clock,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Cpu,
   ShieldAlert,
   ArrowRightLeft,
@@ -25,6 +26,7 @@ import {
   History,
   Undo2,
   ArrowDown,
+  ArrowUp,
   Save,
 } from 'lucide-react'
 import type {
@@ -42,6 +44,9 @@ interface ChatPaneProps {
   messages: ChatMessage[]
   isRunning: boolean
   darkMode: boolean
+  wideMode: boolean
+  jumpToMessageId?: string | null
+  onJumpHandled?: () => void
   onStop: () => void
   onPickQuickPrompt: (prompt: string) => void
   onOpenArtifact: (artifact: ArtifactItem) => void
@@ -129,16 +134,20 @@ function StepsAccordion({ steps }: { steps: ActivityStep[] }) {
 }
 
 /**
- * 旗舰单线程多模态对话画布：
- * - 智能滚动锁（向上回看历史时绝不抢滚动，底部出现「↓ 回到最新」浮钮）
- * - 消息级高阶操作（编辑重发 / 重新生成 / 从此分叉 / 常显最新条交叉审稿）
- * - 轮后文件变动安全胶囊（本轮变更 N 个文件 · 查看差异 · 一键回滚此轮）
+ * 旗舰单线程多模态对话画布（严格锁定视口滚动，彻底根治长文本撑爆/无法滚动问题）：
+ * - min-h-0 overflow-hidden 强制独立内滚动，绝不使用会拖垮外层布局的 scrollIntoView()
+ * - 超长用户输入 / 热交接上下文自动折叠为预览卡，一键「展开全文 / 收起」
+ * - 悬浮轮次导航胶囊（↑ 上一轮 / ↓ 下一轮 / 回到顶部 / 回到最新），长对话跳转效率超越 AGY
+ * - 支持「标准 / 宽屏」阅读宽度切换，充分利用大屏空间
  */
 export function ChatPane({
   agentId,
   messages,
   isRunning,
   darkMode,
+  wideMode,
+  jumpToMessageId,
+  onJumpHandled,
   onStop,
   onPickQuickPrompt,
   onOpenArtifact,
@@ -156,36 +165,112 @@ export function ChatPane({
 }: ChatPaneProps) {
   const activeMeta = getAgentMeta(agentId)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
-  const bottomRef = useRef<HTMLDivElement | null>(null)
+  const msgRefs = useRef<Record<string, HTMLDivElement | null>>({})
   const nearBottomRef = useRef(true)
 
   const [showJumpBottom, setShowJumpBottom] = useState(false)
+  const [showJumpTop, setShowJumpTop] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [auditMenuMsgId, setAuditMenuMsgId] = useState<string | null>(null)
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const [confirmRewindCpId, setConfirmRewindCpId] = useState<string | null>(null)
+  const [expandedUserMsgs, setExpandedUserMsgs] = useState<Record<string, boolean>>({})
 
-  const handleScroll = () => {
+  // 用户提问轮次索引，供悬浮「↑ 上一轮 / ↓ 下一轮」快速跳转
+  const turnIds = useMemo(
+    () => messages.filter((m) => m.role === 'user').map((m) => m.id),
+    [messages],
+  )
+
+  const updateScrollIndicators = useCallback(() => {
     const el = scrollContainerRef.current
     if (!el) return
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-    const isNear = dist < 88
-    nearBottomRef.current = isNear
-    setShowJumpBottom(!isNear && messages.length > 0)
+    const distBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    const isNearBottom = distBottom < 96
+    nearBottomRef.current = isNearBottom
+    setShowJumpBottom(!isNearBottom && el.scrollHeight > el.clientHeight + 80)
+    setShowJumpTop(el.scrollTop > 320)
+  }, [])
+
+  // 用户主动向上滚轮时立即解除自动跟底，绝不和用户抢滚动条
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      nearBottomRef.current = false
+    }
   }
 
-  // 智能防抢滚动：仅当用户停留在底部附近时跟随流式输出
-  useEffect(() => {
-    if (nearBottomRef.current) {
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-    }
-  }, [messages])
-
-  const scrollToBottom = () => {
+  // 安全直控 scrollTop（绝不调用会意外滚动外层 overflow-hidden 的 scrollIntoView！）
+  const scrollToBottom = useCallback((smooth = true) => {
+    const el = scrollContainerRef.current
+    if (!el) return
     nearBottomRef.current = true
     setShowJumpBottom(false)
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    const dist = Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop)
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: smooth && dist < 1200 ? 'smooth' : 'auto',
+    })
+  }, [])
+
+  const scrollToTop = useCallback(() => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    nearBottomRef.current = false
+    el.scrollTo({
+      top: 0,
+      behavior: el.scrollTop < 1200 ? 'smooth' : 'auto',
+    })
+  }, [])
+
+  const scrollToMessageById = useCallback((msgId: string) => {
+    const container = scrollContainerRef.current
+    const target = msgRefs.current[msgId]
+    if (!container || !target) return
+    nearBottomRef.current = false
+    const containerRect = container.getBoundingClientRect()
+    const targetRect = target.getBoundingClientRect()
+    const nextTop = container.scrollTop + (targetRect.top - containerRect.top) - 18
+    container.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' })
+  }, [])
+
+  // 响应来自右侧概览大纲的指定消息跳转
+  useEffect(() => {
+    if (!jumpToMessageId) return
+    scrollToMessageById(jumpToMessageId)
+    onJumpHandled?.()
+  }, [jumpToMessageId, scrollToMessageById, onJumpHandled])
+
+  // 仅当用户停留在底部附近时平滑跟随新流式输出
+  useEffect(() => {
+    if (!nearBottomRef.current) {
+      updateScrollIndicators()
+      return
+    }
+    const el = scrollContainerRef.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    updateScrollIndicators()
+  }, [messages, updateScrollIndicators])
+
+  const jumpTurn = (dir: -1 | 1) => {
+    const container = scrollContainerRef.current
+    if (!container || turnIds.length === 0) return
+    const containerTop = container.getBoundingClientRect().top
+    const positions = turnIds.map((id) => {
+      const node = msgRefs.current[id]
+      if (!node) return { id, delta: 0 }
+      return { id, delta: node.getBoundingClientRect().top - containerTop }
+    })
+    if (dir === -1) {
+      const prev = [...positions].reverse().find((p) => p.delta < -24)
+      if (prev) scrollToMessageById(prev.id)
+      else scrollToTop()
+    } else {
+      const next = positions.find((p) => p.delta > 40)
+      if (next) scrollToMessageById(next.id)
+      else scrollToBottom(true)
+    }
   }
 
   const handleCopy = async (id: string, text: string) => {
@@ -203,13 +288,19 @@ export function ChatPane({
     .find((m) => m.role === 'assistant' && m.status !== 'streaming' && m.content)?.id
 
   return (
-    <section className="relative flex min-w-0 flex-1 flex-col bg-white dark:bg-[#0D0D10]">
+    <section className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white dark:bg-[#0D0D10]">
       <div
         ref={scrollContainerRef}
-        onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-5 py-6"
+        onScroll={updateScrollIndicators}
+        onWheel={handleWheel}
+        data-chat-scroll="true"
+        className="scroll-smooth-pane min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6"
       >
-        <div className="mx-auto max-w-3xl">
+        <div
+          className={`mx-auto w-full transition-all ${
+            wideMode ? 'max-w-none px-2' : 'max-w-4xl'
+          }`}
+        >
           {messages.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <div
@@ -221,23 +312,23 @@ export function ChatPane({
               <h2 className="text-xl font-semibold tracking-tight text-stone-900 dark:text-zinc-100">
                 想让 {activeMeta.shortLabel} 帮你推进什么？
               </h2>
-              <p className="mt-2 max-w-lg text-xs leading-relaxed text-stone-500 dark:text-zinc-400">
+              <p className="mt-2 max-w-xl text-xs leading-relaxed text-stone-500 dark:text-zinc-400">
                 支持全窗口拖拽图片/PDF/音视频/CSV、窗口级截屏红框标注、语音听写、输入{' '}
                 <code className="rounded bg-stone-100 px-1 py-0.5 font-mono dark:bg-zinc-800">/</code> 调指令、
                 <code className="rounded bg-stone-100 px-1 py-0.5 font-mono dark:bg-zinc-800">@</code> 引文件；
-                右侧辅助工作台内置「概览 / 审查 / 文件 / 终端 / 浏览器 / 插件 / 子智能体 / 后台任务」。
+                支持左侧「自动化 / 插件 / 竞技场」与右侧「概览 / 审查 / 文件 / 终端 / 浏览器 / 子智能体 / 后台任务」。
               </p>
 
-              <div className="mt-6 grid w-full max-w-2xl grid-cols-1 gap-2 sm:grid-cols-3">
+              <div className="mt-6 grid w-full max-w-3xl grid-cols-1 gap-2.5 sm:grid-cols-3">
                 {STARTER_PROMPTS.map((item) => (
                   <button
                     key={item}
                     type="button"
                     onClick={() => onPickQuickPrompt(item)}
-                    className="flex flex-col justify-between rounded-xl border border-stone-200/90 bg-[#FAF9F7] p-3 text-left text-xs leading-relaxed text-stone-600 transition hover:border-stone-300 hover:bg-stone-100/80 hover:text-stone-900 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-300 dark:hover:border-zinc-700 dark:hover:bg-zinc-800"
+                    className="flex flex-col justify-between rounded-xl border border-stone-200/90 bg-[#FAF9F7] p-3.5 text-left text-xs leading-relaxed text-stone-600 transition hover:border-stone-300 hover:bg-stone-100/80 hover:text-stone-900 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-300 dark:hover:border-zinc-700 dark:hover:bg-zinc-800"
                   >
                     <span>{item}</span>
-                    <span className="mt-2 inline-flex items-center gap-1 text-[10.5px] font-medium text-indigo-600 dark:text-indigo-400">
+                    <span className="mt-2.5 inline-flex items-center gap-1 text-[10.5px] font-medium text-indigo-600 dark:text-indigo-400">
                       <Sparkles className="h-3 w-3" />
                       点击立即体验
                     </span>
@@ -246,12 +337,15 @@ export function ChatPane({
               </div>
             </div>
           ) : (
-            <div className="space-y-6">
+            <div className="space-y-6 pb-16">
               {messages.map((msg) => {
                 if (msg.role === 'system_handoff') {
                   return (
                     <div
                       key={msg.id}
+                      ref={(el) => {
+                        msgRefs.current[msg.id] = el
+                      }}
                       className="flex items-center gap-3 py-1 text-[11.5px] text-indigo-600 dark:text-indigo-400"
                     >
                       <div className="h-px flex-1 bg-indigo-200/80 dark:bg-indigo-500/25" />
@@ -264,13 +358,23 @@ export function ChatPane({
                   )
                 }
 
-                // 用户消息（含多模态附件 + 编辑重发 + 从此分叉）
+                // 用户消息（超长内容自动优雅折叠，绝不把 AI 回复顶出视野！）
                 if (msg.role === 'user') {
                   const isEditing = editingMsgId === msg.id
+                  const lineCount = msg.content.split(/\r?\n/).length
+                  const isLongUserMsg = msg.content.length > 420 || lineCount > 9
+                  const isExpanded = Boolean(expandedUserMsgs[msg.id])
+
                   return (
-                    <div key={msg.id} className="group flex flex-col items-end gap-1.5">
+                    <div
+                      key={msg.id}
+                      ref={(el) => {
+                        msgRefs.current[msg.id] = el
+                      }}
+                      className="group flex flex-col items-end gap-1.5"
+                    >
                       {msg.attachments && msg.attachments.length > 0 && (
-                        <div className="flex max-w-[85%] flex-wrap justify-end gap-2">
+                        <div className="flex max-w-[90%] flex-wrap justify-end gap-2">
                           {msg.attachments.map((att) => {
                             const imgSrc = att.assetUrl || att.previewDataUrl
                             if (att.kind === 'image' && imgSrc) {
@@ -318,12 +422,12 @@ export function ChatPane({
                       )}
 
                       {isEditing ? (
-                        <div className="w-full max-w-[85%] rounded-2xl border border-indigo-300 bg-white p-2.5 shadow-xs dark:border-indigo-500/40 dark:bg-zinc-900">
+                        <div className="w-full max-w-[90%] rounded-2xl border border-indigo-300 bg-white p-2.5 shadow-xs dark:border-indigo-500/40 dark:bg-zinc-900">
                           <textarea
-                            rows={3}
+                            rows={4}
                             value={editDraft}
                             onChange={(e) => setEditDraft(e.target.value)}
-                            className="w-full resize-none bg-transparent text-sm outline-none dark:text-zinc-100"
+                            className="w-full resize-y bg-transparent text-sm outline-none dark:text-zinc-100"
                           />
                           <div className="mt-2 flex justify-end gap-1.5 text-xs">
                             <button
@@ -348,14 +452,72 @@ export function ChatPane({
                         </div>
                       ) : (
                         msg.content && (
-                          <div className="max-w-[84%] whitespace-pre-wrap rounded-2xl rounded-tr-md bg-stone-100 px-4 py-2.5 text-[14px] leading-relaxed text-stone-900 dark:bg-zinc-800 dark:text-zinc-100">
-                            {msg.content}
+                          <div
+                            className={`relative rounded-2xl rounded-tr-md bg-stone-100 px-4 py-2.5 text-[14px] leading-relaxed text-stone-900 dark:bg-zinc-800 dark:text-zinc-100 ${
+                              wideMode ? 'max-w-[92%]' : 'max-w-[86%]'
+                            }`}
+                          >
+                            <div
+                              className={`whitespace-pre-wrap break-words ${
+                                isLongUserMsg && !isExpanded
+                                  ? 'max-h-44 overflow-hidden'
+                                  : ''
+                              }`}
+                            >
+                              {msg.content}
+                            </div>
+
+                            {isLongUserMsg && !isExpanded && (
+                              <div className="pointer-events-none absolute inset-x-0 bottom-8 h-12 bg-gradient-to-t from-stone-100 to-transparent dark:from-zinc-800" />
+                            )}
+
+                            {isLongUserMsg && (
+                              <div className="mt-2 flex items-center justify-between border-t border-stone-200/80 pt-1.5 text-[11px] dark:border-zinc-700">
+                                <span className="text-stone-400">
+                                  长文本（{msg.content.length} 字 · {lineCount} 行）
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedUserMsgs((prev) => ({
+                                      ...prev,
+                                      [msg.id]: !isExpanded,
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-indigo-600 hover:bg-stone-200/70 dark:text-indigo-400 dark:hover:bg-zinc-700"
+                                >
+                                  {isExpanded ? (
+                                    <>
+                                      <ChevronUp className="h-3 w-3" />
+                                      收起
+                                    </>
+                                  ) : (
+                                    <>
+                                      <ChevronDown className="h-3 w-3" />
+                                      展开全文
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            )}
                           </div>
                         )
                       )}
 
                       {!isEditing && !isRunning && (
                         <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopy(msg.id, msg.content)}
+                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800"
+                          >
+                            {copiedId === msg.id ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            复制
+                          </button>
                           <button
                             type="button"
                             onClick={() => {
@@ -389,8 +551,14 @@ export function ChatPane({
                 const isLatestCompleted = msg.id === lastCompletedAssistantId
 
                 return (
-                  <div key={msg.id} className="group flex flex-col gap-1.5">
-                    <div className="flex items-center justify-between gap-2">
+                  <div
+                    key={msg.id}
+                    ref={(el) => {
+                      msgRefs.current[msg.id] = el
+                    }}
+                    className="group flex flex-col gap-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <span className={`h-2 w-2 rounded-full ${msgAgent.dotClass}`} />
                         <span className="text-xs font-semibold text-stone-800 dark:text-zinc-200">
@@ -444,7 +612,6 @@ export function ChatPane({
                           </button>
                         )}
 
-                        {/* 最新完成的回复常显「交叉审稿」胶囊，不再藏在 hover 里 */}
                         {msg.content && msg.status !== 'streaming' && (
                           <div className="relative">
                             <button
@@ -528,13 +695,13 @@ export function ChatPane({
                       </div>
                     </div>
 
-                    <div className="pl-4">
+                    <div className="min-w-0 pl-4">
                       {msg.steps && msg.steps.length > 0 && (
                         <StepsAccordion steps={msg.steps} />
                       )}
 
                       {msg.content ? (
-                        <div>
+                        <div className="min-w-0">
                           <MarkdownRenderer
                             content={msg.content}
                             darkMode={darkMode}
@@ -556,7 +723,7 @@ export function ChatPane({
                         </div>
                       ) : null}
 
-                      {/* 轮后文件改动时光机胶囊（无需自己去翻标签，一键查看 Diff 或回滚本轮！） */}
+                      {/* 轮后文件改动时光机胶囊 */}
                       {msg.checkpointRef && msg.checkpointRef.changedFilesCount > 0 && (
                         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-3 py-2 text-xs text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
                           <div className="flex min-w-0 items-center gap-1.5">
@@ -713,20 +880,58 @@ export function ChatPane({
               })}
             </div>
           )}
-          <div ref={bottomRef} />
         </div>
       </div>
 
-      {/* 向上回看历史时的优雅悬浮「回到最新」按钮 */}
-      {showJumpBottom && (
-        <button
-          type="button"
-          onClick={scrollToBottom}
-          className="absolute right-6 bottom-4 z-10 inline-flex items-center gap-1 rounded-full border border-stone-200 bg-white/95 px-3 py-1.5 text-xs font-medium text-stone-700 shadow-md backdrop-blur-xs transition hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-900/95 dark:text-zinc-200"
-        >
-          <ArrowDown className="h-3.5 w-3.5" />
-          回到最新
-        </button>
+      {/* 超越 AGY 的长对话悬浮快速跳转条（配合底部 pb-16 留白，绝不遮挡最后一行正文） */}
+      {(showJumpBottom || showJumpTop || turnIds.length >= 2) && messages.length > 0 && (
+        <div className="pointer-events-none absolute right-5 bottom-2.5 z-10 flex items-center gap-1.5">
+          {turnIds.length >= 2 && (
+            <div className="pointer-events-auto inline-flex items-center rounded-full border border-stone-200/90 bg-white/95 p-0.5 text-[11px] text-stone-600 shadow-md backdrop-blur-xs dark:border-zinc-700 dark:bg-zinc-900/95 dark:text-zinc-300">
+              <button
+                type="button"
+                onClick={() => jumpTurn(-1)}
+                title="跳到上一轮提问"
+                className="inline-flex items-center gap-0.5 rounded-full px-2 py-1 hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                <ChevronUp className="h-3.5 w-3.5" />
+                上一轮
+              </button>
+              <span className="h-3 w-px bg-stone-200 dark:bg-zinc-700" />
+              <button
+                type="button"
+                onClick={() => jumpTurn(1)}
+                title="跳到下一轮提问"
+                className="inline-flex items-center gap-0.5 rounded-full px-2 py-1 hover:bg-stone-100 dark:hover:bg-zinc-800"
+              >
+                下一轮
+                <ChevronDown className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {showJumpTop && (
+            <button
+              type="button"
+              onClick={scrollToTop}
+              title="快速回到对话顶部"
+              className="pointer-events-auto inline-flex h-7 w-7 items-center justify-center rounded-full border border-stone-200/90 bg-white/95 text-stone-600 shadow-md backdrop-blur-xs transition hover:bg-stone-100 dark:border-zinc-700 dark:bg-zinc-900/95 dark:text-zinc-300"
+            >
+              <ArrowUp className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          {showJumpBottom && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom(true)}
+              className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-white/95 px-3 py-1 text-xs font-medium text-indigo-700 shadow-md backdrop-blur-xs transition hover:bg-indigo-50 dark:border-indigo-500/40 dark:bg-zinc-900/95 dark:text-indigo-300"
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+              回到最新
+            </button>
+          )}
+        </div>
       )}
     </section>
   )

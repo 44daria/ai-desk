@@ -165,6 +165,23 @@ function parseRateLimitInfo(message) {
   }
 
   if (!resetAt) {
+    // 兼容 "Resets in 1m50s" / "Resets in 2h15m" 紧凑倒计时格式
+    const compactMatch = message.match(
+      /resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?!s))?\s*(?:(\d+)\s*s)?/i,
+    )
+    if (compactMatch && (compactMatch[1] || compactMatch[2] || compactMatch[3])) {
+      const h = Number(compactMatch[1] || 0)
+      const m = Number(compactMatch[2] || 0)
+      const s = Number(compactMatch[3] || 0)
+      const totalMs = (h * 3600 + m * 60 + s) * 1000
+      if (totalMs > 0) {
+        resetAt = Date.now() + totalMs
+        resetLabel = [h ? `${h}h` : '', m ? `${m}m` : '', s ? `${s}s` : ''].filter(Boolean).join('')
+      }
+    }
+  }
+
+  if (!resetAt) {
     const relMatch = message.match(/(\d+)\s*(second|minute|min|hour|hr)s?/i)
     if (relMatch) {
       const amount = Number(relMatch[1])

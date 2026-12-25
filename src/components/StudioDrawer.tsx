@@ -18,6 +18,7 @@ import type {
   ArtifactItem,
   AttachmentItem,
   BackgroundTaskRecord,
+  ChatMessage,
   CustomAcpAgent,
   DrawerTab,
   SubagentRunRecord,
@@ -83,6 +84,10 @@ export interface StudioDrawerProps {
   refreshSignal: number
   isWide?: boolean
   onToggleWide?: () => void
+  messages?: ChatMessage[]
+  onJumpToMessage?: (msgId: string) => void
+  onSaveDraft?: () => void
+  onOpenQuota?: () => void
   onNotifyToast: (msg: string) => void
   onWorkspaceMutated: () => void
 }
@@ -146,9 +151,12 @@ export function StudioDrawer(props: StudioDrawerProps) {
   const runningTasks = props.tasks.filter((t) => t.status === 'running').length
 
   return (
-    <aside className="flex h-full w-full flex-col border-l border-stone-200/90 bg-[#FAF9F7] text-stone-900 dark:border-zinc-800 dark:bg-[#141417] dark:text-zinc-100">
+    <aside
+      data-studio-drawer="true"
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden border-l border-stone-200/90 bg-[#FAF9F7] text-stone-900 dark:border-zinc-800 dark:bg-[#141417] dark:text-zinc-100"
+    >
       {/* 顶部标题栏（非概览页时显示 ← 概览 一键返回） */}
-      <div className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-stone-200/80 bg-white/80 px-3 backdrop-blur-xs dark:border-zinc-800 dark:bg-[#141417]/90">
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-stone-200/80 bg-white/85 px-3 backdrop-blur-xs dark:border-zinc-800 dark:bg-[#141417]/90">
         <div className="flex min-w-0 items-center gap-1.5">
           {activeTab !== 'overview' && (
             <button
@@ -241,7 +249,11 @@ export function StudioDrawer(props: StudioDrawerProps) {
           runningSubagentCount={runningSubagents}
           taskCount={props.tasks.length}
           runningTaskCount={runningTasks}
+          messages={props.messages}
           onSelectTab={onChangeTab}
+          onJumpToMessage={props.onJumpToMessage}
+          onSaveDraft={props.onSaveDraft}
+          onOpenQuota={props.onOpenQuota}
         />
       )}
 
