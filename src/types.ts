@@ -1,4 +1,4 @@
-export type BuiltinAgentId = 'agy' | 'codex' | 'claude' | 'gemini'
+export type BuiltinAgentId = 'agy' | 'codex' | 'claude' | 'gemini' | 'kiro'
 export type AgentId = BuiltinAgentId | (string & {})
 
 export type ExecutionMode = 'safe' | 'edit' | 'auto'
@@ -798,6 +798,18 @@ export const AGENTS: AgentMeta[] = [
     badgeClass:
       'bg-sky-50 text-sky-700 border-sky-200/80 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30',
     accentHex: '#0284C7',
+  },
+  {
+    id: 'kiro',
+    name: 'KiroCrew',
+    shortLabel: 'Kiro',
+    subtitle: '本机 KiroCrew（Claude Sonnet/Haiku · DeepSeek · Qwen）',
+    commandName: 'kirocrew',
+    contextWindow: 200_000,
+    dotClass: 'bg-violet-500',
+    badgeClass:
+      'bg-violet-50 text-violet-700 border-violet-200/80 dark:bg-violet-500/15 dark:text-violet-300 dark:border-violet-500/30',
+    accentHex: '#7C3AED',
   },
 ]
 

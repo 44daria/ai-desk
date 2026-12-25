@@ -7,9 +7,10 @@ const store = require('./store.cjs')
 const geminiApi = require('./geminiApi.cjs')
 const systemProxy = require('./systemProxy.cjs')
 const agyAcpEngine = require('./agyAcpEngine.cjs')
+const kiroAcpEngine = require('./kiroAcpEngine.cjs')
 const cloudDriveEngine = require('./cloudDriveEngine.cjs')
 
-const BUILTIN_AGENTS = ['agy', 'codex', 'claude', 'gemini']
+const BUILTIN_AGENTS = ['agy', 'codex', 'claude', 'gemini', 'kiro']
 const activeRuns = new Map()
 const binCache = new Map()
 const modelsCache = new Map()
@@ -231,6 +232,29 @@ async function checkAllAgents(bypassCache = false) {
         }
       }
 
+      if (id === 'kiro') {
+        const info = kiroAcpEngine.detectKiroInstallation(bypassCache)
+        const health = healthMap[id] || {}
+        const isStillLimited =
+          Boolean(health.rateLimited) &&
+          (!health.resetAt || health.resetAt > Date.now())
+        return {
+          id,
+          available: Boolean(info.available),
+          path: info.path || null,
+          runtimeKind: info.available ? 'node-script' : null,
+          version: health.version || info.version || null,
+          lastLatencyMs: health.lastLatencyMs || null,
+          lastStatus: isStillLimited
+            ? 'rate_limited'
+            : health.lastStatus || (info.available ? 'ready' : 'missing'),
+          lastMessage: health.lastMessage || null,
+          rateLimited: isStillLimited,
+          resetAt: isStillLimited ? health.resetAt || null : null,
+          resetLabel: isStillLimited ? health.resetLabel || null : null,
+        }
+      }
+
       const bin = await findAgentBinary(id, bypassCache)
       const health = healthMap[id] || {}
       const isStillLimited =
@@ -277,12 +301,20 @@ function probeVersionAsync(bin) {
 
 async function diagnoseAgents() {
   binCache.clear()
+  kiroAcpEngine.clearDiscoveryCache()
   const base = await checkAllAgents(true)
   return Promise.all(
     base.map(async (item) => {
       if (!item.available) return item
       if (item.id === 'gemini' && item.runtimeKind === 'api-direct') {
         return { ...item, version: 'Gemini API 直连 (GEMINI_API_KEY)' }
+      }
+      if (item.id === 'kiro') {
+        const diag = await kiroAcpEngine.diagnoseKiro()
+        if (diag?.version) {
+          store.updateAgentHealth('kiro', { version: diag.version })
+        }
+        return { ...item, version: diag?.version || item.version }
       }
       const bin = await findAgentBinary(item.id)
       const version = await probeVersionAsync(bin)
@@ -581,6 +613,10 @@ async function fetchAgentModelsUncached(agentId) {
       defaultEffort: null,
       models,
     }
+  }
+
+  if (agentId === 'kiro') {
+    return kiroAcpEngine.listKiroModels(true)
   }
 
   return { agentId, defaultModel: null, defaultEffort: null, models: [] }
@@ -1195,6 +1231,35 @@ async function startRun(
       })
 
     return { ok: true }
+  }
+
+  // KiroCrew（KAS ACP + 官方 KiroCrew CLI 双路由）：动态探测安装路径，免配置 PATH
+  if (agentId === 'kiro') {
+    const install = kiroAcpEngine.detectKiroInstallation()
+    if (!install.available) {
+      return {
+        ok: false,
+        error: '本机未检测到 KiroCrew 安装，请确认已安装 KiroCrew 后点击底部「CLI 体检」刷新。',
+      }
+    }
+    const workingDir = cloudDriveEngine.getEffectiveLocalCwd(cwd)
+    return kiroAcpEngine.startKiroAcpRun(
+      {
+        requestId,
+        prompt,
+        cwd: workingDir,
+        cloudWorkspaceUri: cloudDriveEngine.isCloudPath(cwd) ? cwd : null,
+        fallbackContext,
+        mode,
+        sessionId,
+        attachments,
+        model,
+        effort,
+        skillsBundle: combinedContextBundle,
+        extraDirs,
+      },
+      onEvent,
+    )
   }
 
   const bin = await findAgentBinary(agentId)
@@ -1907,8 +1972,9 @@ function killProcessTree(child) {
 
 function cancelRun(requestId) {
   const agyCancelled = agyAcpEngine.cancelRun(requestId)
+  const kiroCancelled = kiroAcpEngine.cancelRun(requestId)
   const entry = activeRuns.get(requestId)
-  if (!entry) return agyCancelled
+  if (!entry) return agyCancelled || kiroCancelled
   entry.cancelled = true
   try {
     const toolApproval = require('./toolApproval.cjs')
@@ -1932,6 +1998,7 @@ function cancelRun(requestId) {
 
 function cancelAll() {
   agyAcpEngine.cancelAll()
+  kiroAcpEngine.cancelAll()
   for (const [id] of activeRuns) {
     cancelRun(id)
   }
@@ -1940,10 +2007,12 @@ function cancelAll() {
 function shutdown() {
   cancelAll()
   agyAcpEngine.shutdown()
+  kiroAcpEngine.shutdown()
 }
 
 function clearBinCache() {
   binCache.clear()
+  kiroAcpEngine.clearDiscoveryCache()
 }
 
 module.exports = {

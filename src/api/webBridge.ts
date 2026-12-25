@@ -68,6 +68,133 @@ export function ensureWebBridge() {
     return (await res.json()) as T
   }
 
+  function openWebInputDialog(options: {
+    title: string
+    description?: string
+    placeholder?: string
+    initialValue?: string
+    confirmLabel?: string
+  }): Promise<string | null> {
+    return new Promise((resolve) => {
+      if (typeof document === 'undefined') {
+        resolve(null)
+        return
+      }
+      const isDark = document.documentElement.classList.contains('dark')
+      const overlay = document.createElement('div')
+      overlay.setAttribute('role', 'dialog')
+      overlay.setAttribute('aria-modal', 'true')
+      overlay.className =
+        'fixed inset-0 z-[70] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]'
+
+      const card = document.createElement('div')
+      card.className = isDark
+        ? 'w-full max-w-md overflow-hidden rounded-2xl border border-zinc-700/90 bg-zinc-900 text-zinc-100 shadow-2xl'
+        : 'w-full max-w-md overflow-hidden rounded-2xl border border-stone-200/90 bg-white text-stone-900 shadow-2xl'
+
+      const body = document.createElement('div')
+      body.className = 'px-5 pt-4 pb-3'
+
+      const heading = document.createElement('h3')
+      heading.className = 'text-[14.5px] font-semibold tracking-tight'
+      heading.textContent = options.title
+      body.appendChild(heading)
+
+      if (options.description) {
+        const desc = document.createElement('p')
+        desc.className = isDark
+          ? 'mt-1 text-xs leading-relaxed text-zinc-400'
+          : 'mt-1 text-xs leading-relaxed text-stone-500'
+        desc.textContent = options.description
+        body.appendChild(desc)
+      }
+
+      const input = document.createElement('input')
+      input.type = 'text'
+      input.value = options.initialValue || ''
+      input.placeholder = options.placeholder || ''
+      input.className = isDark
+        ? 'mt-3 w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-[13.5px] text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-indigo-400 focus:ring-2 focus:ring-indigo-400/20'
+        : 'mt-3 w-full rounded-xl border border-stone-300 bg-stone-50 px-3 py-2 text-[13.5px] text-stone-900 outline-none placeholder:text-stone-400 focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-500/20'
+      body.appendChild(input)
+
+      const footer = document.createElement('div')
+      footer.className = isDark
+        ? 'flex items-center justify-between border-t border-zinc-800 bg-zinc-950/50 px-5 py-3'
+        : 'flex items-center justify-between border-t border-stone-100 bg-stone-50/70 px-5 py-3'
+
+      const hint = document.createElement('span')
+      hint.className = isDark ? 'text-[11px] text-zinc-500' : 'text-[11px] text-stone-400'
+      hint.textContent = 'Enter 确认 · Esc 取消'
+      footer.appendChild(hint)
+
+      const actions = document.createElement('div')
+      actions.className = 'flex items-center gap-2'
+
+      const cancelBtn = document.createElement('button')
+      cancelBtn.type = 'button'
+      cancelBtn.textContent = '取消'
+      cancelBtn.className = isDark
+        ? 'rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800'
+        : 'rounded-xl border border-stone-200 bg-white px-3.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100'
+
+      const okBtn = document.createElement('button')
+      okBtn.type = 'button'
+      okBtn.textContent = options.confirmLabel || '确定'
+      okBtn.className = isDark
+        ? 'rounded-xl bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-zinc-900 hover:bg-white'
+        : 'rounded-xl bg-stone-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-stone-800'
+
+      actions.appendChild(cancelBtn)
+      actions.appendChild(okBtn)
+      footer.appendChild(actions)
+      card.appendChild(body)
+      card.appendChild(footer)
+      overlay.appendChild(card)
+
+      let settled = false
+      const cleanup = (result: string | null) => {
+        if (settled) return
+        settled = true
+        window.removeEventListener('keydown', onKeyDown, true)
+        overlay.remove()
+        resolve(result)
+      }
+
+      const submit = () => {
+        const val = input.value.trim()
+        cleanup(val ? val : null)
+      }
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          e.stopPropagation()
+          cleanup(null)
+        }
+      }
+
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault()
+          submit()
+        }
+      })
+      cancelBtn.addEventListener('click', () => cleanup(null))
+      okBtn.addEventListener('click', submit)
+      overlay.addEventListener('mousedown', (e) => {
+        if (e.target === overlay) cleanup(null)
+      })
+
+      window.addEventListener('keydown', onKeyDown, true)
+      document.body.appendChild(overlay)
+      window.requestAnimationFrame(() => {
+        input.focus()
+        input.select()
+      })
+    })
+  }
+
   function pickBrowserFiles(): Promise<AttachmentItem[]> {
     return new Promise((resolve) => {
       const input = document.createElement('input')
@@ -111,18 +238,22 @@ export function ensureWebBridge() {
       ),
     fetchAllQuotas: () => apiGet('/api/quotas'),
     getServerInfo: async () => {
-      const h = await apiGet<{
-        url: string
-        port: number
-        geminiApiConfigured: boolean
-        defaultDraftsDir: string
-      }>('/api/health')
+      const [h, d] = await Promise.all([
+        apiGet<{
+          url: string
+          port: number
+          geminiApiConfigured: boolean
+        }>('/api/health'),
+        apiGet<{ defaultDir?: string }>('/api/drafts/config').catch(() => ({
+          defaultDir: '',
+        })),
+      ])
       return {
         running: true,
         url: h.url,
         port: h.port,
         geminiApiConfigured: h.geminiApiConfigured,
-        defaultDraftsDir: h.defaultDraftsDir,
+        defaultDraftsDir: d.defaultDir || '',
       }
     },
     getDraftsConfig: () => apiGet('/api/drafts/config'),
@@ -211,10 +342,12 @@ export function ensureWebBridge() {
       return r.cwd
     },
     pickWorkspace: async () => {
-      const entered = window.prompt(
-        '请输入要切换的本机工作区绝对路径（例如 D:\\Projects\\my-app 或 ~/Projects/my-app）：',
-      )
-      return entered && entered.trim() ? entered.trim() : null
+      return openWebInputDialog({
+        title: '切换本机工作区目录',
+        description: '请输入要切换的本机工作区绝对路径（例如 D:\\Projects\\my-app 或 ~/Projects/my-app）。',
+        placeholder: 'D:\\Projects\\my-app',
+        confirmLabel: '切换目录',
+      })
     },
     registerWorkspace: async (cwd) => {
       try {

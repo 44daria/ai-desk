@@ -2,6 +2,23 @@
 
 All notable changes to **AI Desk** are documented in this file.
 
+## [0.3.2] - 2026-12-25
+
+### Fixed
+- **Default-Deny Local API Auth & Strict Same-Port CORS (`localServer.cjs`, `cloudDriveEngine.cjs`, `runtimeLog.cjs`)**: Inverted `/api/*` auth to default-deny (only `GET /api/health` stays public, with local paths omitted); all APIs require `X-AiDesk-Token` (with `HttpOnly; SameSite=Strict` session cookie for browser `<img>`/`EventSource`), removed `allowWorkspaceRoot` mutation from `GET /api/workspace/files`, locked CORS strictly to `activePort` with zero CORS header on token-injecting HTML, normalized Windows trailing space/dot filenames in `validateCloudUploadFile`, and expanded secret redaction in `runtimeLog.cjs`.
+- **Eradicated `window.prompt()` Across Electron & Web (`InputDialogModal.tsx`)**: Replaced every native `window.prompt()` call (unsupported in Electron) with a dark/light-aware React `InputDialogModal`, making **Project Rename (`R`)**, **New Section**, **Edit Tags**, and Web workspace path input work reliably in both Electron Desktop and Browser. Also wired live keyboard shortcuts (`P`/`R`/`E`/`O`/`A`/`Esc`) inside the Codex Project Context Menu.
+- **Wide Code Block & Table Overflow (`MarkdownRenderer.tsx`, `ChatPane.tsx`)**: Added `min-w-0 max-w-full overflow-x-auto` containment so wide lines inside fenced code blocks and Markdown tables scroll cleanly inside their cards without clipping.
+
+### Added & Redesigned (Surpassing Codex Desktop & AGY Desktop GUI)
+- **Codex-Style Minimalist Composer + Unified `+` Popover + SketchPad (`Composer.tsx`, `SketchPadModal.tsx`, `ModelPickerPill.tsx`)**:
+  - Replaced cluttered composer buttons with a clean single-row bar: **`+` Unified Popover** (Files/Folders `Ctrl+U`, Screen Capture & Red-Box Annotation, `/goal`, `/plan`, built-in HTML5 **SketchPad** drawing-to-PNG, `@` workspace file mention, quick-toggle top Skills & MCP panel) + **`🛡️` Codex Approval Shield Popover** (`只读规划` / `按需批准` / `完全自动`) + right-side borderless Model & Effort pill + circular Voice & Send/Stop controls.
+- **Always-Visible Bottom Output Action Bar & Codex Approval Card (`ChatPane.tsx`)**:
+  - Added a persistent, never-hidden action bar at the **bottom** of every completed AI reply: **复制** (Markdown), **复制纯文本** (cleanly stripped for Word/PPT/WeChat), **存草稿**, **交叉审稿**, **重试**, **从此分叉**, plus character count — keeping the top message header airy and minimal.
+  - Upgraded the in-chat Tool Approval Card with `Terminal`/`FileEdit` icons, collapsible monospace preview, primary/secondary/destructive hierarchy, and global **`Y` (批准) / `A` (本轮全放) / `N` (拒绝)** hotkeys.
+- **Decluttered TopBar (`TopBar.tsx`)**: Moved secondary toggles (`全宽阅读`, `窗口置顶`, `时光机快照`, `快捷命令面板`) into a sleek `···` overflow menu.
+- **Dynamic KiroCrew Local Engine Integration (`electron/kiroAcpEngine.cjs`, `cliRunner.cjs`, `quotaEngine.cjs`)**:
+  - Dynamically discovers local KiroCrew installation (`BUNDLED-VERSION` + `install.json` + official CLI wrapper; zero hardcoded versions, zero secret file reads) to unlock 8 live Kiro models (`auto`, `claude-sonnet-4.5`, `claude-haiku-4.5`, `deepseek-3.2`, `minimax-m2.5`, `minimax-m2.1`, `glm-5`, `qwen3-coder-next`) plus local 7-day credit reporting.
+
 ## [0.3.1] - 2026-12-25
 
 ### Fixed (P0 — Stability, Cloud-First Reliability & Security)

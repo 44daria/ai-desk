@@ -92,7 +92,9 @@ function persistDiskCache() {
 }
 
 function validateCloudUploadFile(relPath, byteLength) {
-  const ext = path.extname(String(relPath || '')).toLowerCase()
+  // P2-1：剥离 Windows NTFS 会静默截掉的末尾空格与点号，防止 `model.mph ` / `payload.exe.` 绕过扩展名黑名单
+  const normalizedName = String(relPath || '').trim().replace(/[. ]+$/, '')
+  const ext = path.extname(normalizedName).toLowerCase()
   if (BLOCKED_CLOUD_UPLOAD_EXTS.has(ext)) {
     return {
       ok: false,

@@ -303,7 +303,7 @@ export function StatusHud({
           title="AI Desk 当前运行版本（确认桌面端与源码完全同步）"
           className="hidden sm:inline rounded bg-stone-200/70 px-1.5 py-0.5 font-mono text-[10px] text-stone-500 dark:bg-zinc-800 dark:text-zinc-400"
         >
-          v0.3.1
+          v0.3.2
         </span>
 
         <span className="hidden 2xl:inline text-[10px] text-stone-400 dark:text-zinc-600">

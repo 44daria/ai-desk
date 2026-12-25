@@ -6,6 +6,7 @@ const path = require('path')
 const cliRunner = require('./cliRunner.cjs')
 const store = require('./store.cjs')
 const geminiApi = require('./geminiApi.cjs')
+const kiroAcpEngine = require('./kiroAcpEngine.cjs')
 const systemProxy = require('./systemProxy.cjs')
 
 /**
@@ -444,18 +445,70 @@ async function fetchGeminiQuota() {
 }
 
 /**
- * 并发拉取全部 4 个本地订阅 CLI 的真实额度与账户状态
+ * 5. KiroCrew 账户与本地实耗统计（经官方非敏感命令读取，绝不触碰凭据文件）
+ */
+async function fetchKiroQuota() {
+  const health = (await cliRunner.checkAllAgents()).find((a) => a.id === 'kiro')
+  const info = await kiroAcpEngine.getKiroQuotaInfo()
+
+  if (!info.installed) {
+    return {
+      agentId: 'kiro',
+      status: 'missing',
+      planLabel: null,
+      groups: [],
+      summaryText: '未检测到 KiroCrew 安装',
+      fetchedAt: Date.now(),
+    }
+  }
+
+  if (!info.signedIn && info.kasRoute === 'kas-bundle') {
+    return {
+      agentId: 'kiro',
+      status: 'unauthenticated',
+      planLabel: 'KiroCrew',
+      groups: [],
+      note: '已检测到本机 KiroCrew，但尚未登录 Kiro 账户。请打开 KiroCrew 桌面端登录或运行 `kirocrew kas login`。',
+      fetchedAt: Date.now(),
+    }
+  }
+
+  const usageParts = []
+  if (info.usage7d) {
+    usageParts.push(
+      `近 7 天本地实耗 ${info.usage7d.credits.toFixed(2)} credits（${info.usage7d.turns} 轮）`,
+    )
+  }
+  if (typeof info.todayCredits === 'number') {
+    usageParts.push(`今日 ${info.todayCredits.toFixed(2)} credits`)
+  }
+  const usageTail = usageParts.length > 0 ? `；${usageParts.join('，')}。` : '。'
+
+  return {
+    agentId: 'kiro',
+    status: health?.rateLimited ? 'limited' : info.signedIn ? 'ok' : 'info',
+    planLabel: info.accountType ? `KiroCrew (${info.accountType})` : 'KiroCrew 账户配额',
+    note: `使用本机 KiroCrew 账户额度（路由：${info.kasRoute || 'kas-bundle'}）。KiroCrew 本地不公开剩余百分比配额接口${usageTail}`,
+    headlineResetAt: health?.resetAt || null,
+    groups: [],
+    fetchedAt: Date.now(),
+  }
+}
+
+/**
+ * 并发拉取全部 5 个本地订阅 CLI / 引擎的真实额度与账户状态
  */
 async function fetchAllQuotas() {
-  const [agy, codex, claude, gemini] = await Promise.all([
+  const [agy, codex, claude, gemini, kiro] = await Promise.all([
     fetchAgyQuota(),
     fetchCodexQuota(),
     fetchClaudeQuota(),
     fetchGeminiQuota(),
+    fetchKiroQuota(),
   ])
   return {
     fetchedAt: Date.now(),
-    items: [agy, codex, claude, gemini],
+    items: [agy, codex, claude, gemini, kiro],
   }
 }
 

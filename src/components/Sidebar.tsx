@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Plus,
   Search,
@@ -33,6 +33,7 @@ import {
 } from 'lucide-react'
 import type { AgentId, ProjectFolder, Thread } from '../types'
 import { getAgentMeta } from '../types'
+import { InputDialogModal } from './InputDialogModal'
 
 interface SidebarProps {
   threads: Thread[]
@@ -191,6 +192,15 @@ export function Sidebar({
     y: number
     showSectionPicker: boolean
   } | null>(null)
+  const [inputDialog, setInputDialog] = useState<{
+    title: string
+    description?: string
+    placeholder?: string
+    initialValue: string
+    confirmLabel: string
+    allowEmpty: boolean
+    onConfirm: (value: string) => void
+  } | null>(null)
 
   const toggleGroupMode = () => {
     setGroupMode((prev) => {
@@ -207,15 +217,6 @@ export function Sidebar({
       return next
     })
   }
-
-  useEffect(() => {
-    if (!projectMenu) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setProjectMenu(null)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [projectMenu])
 
   const q = searchQuery.trim().toLowerCase()
   const visibleThreads = useMemo(
@@ -366,6 +367,13 @@ export function Sidebar({
   ) => {
     e.preventDefault()
     e.stopPropagation()
+    const activeEl = document.activeElement as HTMLElement | null
+    if (
+      activeEl &&
+      (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')
+    ) {
+      activeEl.blur()
+    }
     const menuW = 216
     const menuH = 290
     const x = Math.min(window.innerWidth - menuW - 12, Math.max(12, e.clientX))
@@ -376,6 +384,99 @@ export function Sidebar({
   const activeMenuGroup = projectMenu
     ? projectGroups.find((g) => g.key === projectMenu.key) || null
     : null
+
+  const openRenameProjectDialog = useCallback(
+    (group: DerivedProjectGroup) => {
+      setInputDialog({
+        title: '重命名项目显示名',
+        description:
+          '仅修改侧栏显示别名，不影响真实目录或云端路径名；留空确认可恢复原名。',
+        placeholder: getProjectDisplayName(group.path),
+        initialValue: group.name,
+        confirmLabel: '保存名称',
+        allowEmpty: true,
+        onConfirm: (next) => {
+          onRenameProject(group.path, next.trim())
+        },
+      })
+    },
+    [onRenameProject],
+  )
+
+  const openNewSectionDialog = useCallback(
+    (group: DerivedProjectGroup) => {
+      setInputDialog({
+        title: '新建项目分区',
+        description: `输入新的分区名称，系统会自动将「${group.name}」移入该分区。`,
+        placeholder: '例如：论文写作、仿真实验',
+        initialValue: '',
+        confirmLabel: '创建并移入',
+        allowEmpty: false,
+        onConfirm: (custom) => {
+          const trimmed = custom.trim()
+          if (trimmed) {
+            onMoveProjectSection(group.path, trimmed)
+          }
+        },
+      })
+    },
+    [onMoveProjectSection],
+  )
+
+  useEffect(() => {
+    if (!projectMenu || !activeMenuGroup || inputDialog) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setProjectMenu(null)
+        return
+      }
+      const activeEl = document.activeElement as HTMLElement | null
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable)
+      ) {
+        return
+      }
+      const key = e.key.toLowerCase()
+      if (key === 'p') {
+        e.preventDefault()
+        onTogglePinProject(activeMenuGroup.path)
+        setProjectMenu(null)
+      } else if (key === 'r') {
+        e.preventDefault()
+        setProjectMenu(null)
+        openRenameProjectDialog(activeMenuGroup)
+      } else if (key === 'e') {
+        e.preventDefault()
+        onOpenProjectSettings(activeMenuGroup.path)
+        setProjectMenu(null)
+      } else if (key === 'o') {
+        e.preventDefault()
+        onOpenProjectLocation(activeMenuGroup.path)
+        setProjectMenu(null)
+      } else if (key === 'a') {
+        e.preventDefault()
+        onArchiveProjectThreads(activeMenuGroup.path)
+        setProjectMenu(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [
+    projectMenu,
+    activeMenuGroup,
+    inputDialog,
+    onTogglePinProject,
+    openRenameProjectDialog,
+    onOpenProjectSettings,
+    onOpenProjectLocation,
+    onArchiveProjectThreads,
+  ])
 
   const renderThreadCard = (thread: Thread, compactInProject: boolean) => {
     const meta = getAgentMeta(thread.agentId)
@@ -531,18 +632,23 @@ export function Sidebar({
                 type="button"
                 title="编辑标签（逗号分隔）"
                 onClick={() => {
-                  const raw = window.prompt(
-                    '设置会话标签（用逗号分隔，留空清空）：',
-                    (thread.tags || []).join(', '),
-                  )
-                  if (raw !== null) {
-                    const tags = raw
-                      .split(/[,，\s]+/)
-                      .map((s) => s.trim())
-                      .filter(Boolean)
-                      .slice(0, 5)
-                    onUpdateTags(thread.id, tags)
-                  }
+                  setInputDialog({
+                    title: '编辑会话标签',
+                    description:
+                      '设置会话标签（用逗号或空格分隔，最多 5 个），留空确认可清空全部标签。',
+                    placeholder: '例如：仿真, 论文, 待复核',
+                    initialValue: (thread.tags || []).join(', '),
+                    confirmLabel: '保存标签',
+                    allowEmpty: true,
+                    onConfirm: (raw) => {
+                      const tags = raw
+                        .split(/[,，\s]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean)
+                        .slice(0, 5)
+                      onUpdateTags(thread.id, tags)
+                    },
+                  })
                 }}
                 className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800"
               >
@@ -984,14 +1090,9 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => {
-                const next = window.prompt(
-                  '设置项目侧栏显示名称（不影响真实目录名，留空恢复原名）：',
-                  activeMenuGroup.name,
-                )
-                if (next !== null) {
-                  onRenameProject(activeMenuGroup.path, next.trim())
-                }
+                const target = activeMenuGroup
                 setProjectMenu(null)
+                openRenameProjectDialog(target)
               }}
               className="flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-stone-700 transition hover:bg-stone-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
             >
@@ -1074,11 +1175,9 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={() => {
-                    const custom = window.prompt('输入新分区名称（例如 论文写作、仿真实验）：')
-                    if (custom && custom.trim()) {
-                      onMoveProjectSection(activeMenuGroup.path, custom.trim())
-                    }
+                    const target = activeMenuGroup
                     setProjectMenu(null)
+                    openNewSectionDialog(target)
                   }}
                   className="flex w-full items-center gap-1 rounded-lg px-2 py-1 text-left text-[11px] font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-500/15"
                 >
@@ -1138,6 +1237,22 @@ export function Sidebar({
           </div>
         </>
       )}
+
+      <InputDialogModal
+        open={Boolean(inputDialog)}
+        title={inputDialog?.title || ''}
+        description={inputDialog?.description}
+        placeholder={inputDialog?.placeholder}
+        initialValue={inputDialog?.initialValue || ''}
+        confirmLabel={inputDialog?.confirmLabel || '确定'}
+        allowEmpty={inputDialog?.allowEmpty ?? false}
+        onConfirm={(val) => {
+          const handler = inputDialog?.onConfirm
+          setInputDialog(null)
+          handler?.(val)
+        }}
+        onCancel={() => setInputDialog(null)}
+      />
     </aside>
   )
 }

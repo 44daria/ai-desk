@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUp,
   Square,
@@ -11,9 +11,18 @@ import {
   Mic,
   MicOff,
   ShieldAlert,
+  ShieldCheck,
+  Zap,
   Slash,
   Plus,
   Sparkles,
+  Paperclip,
+  Target,
+  Lightbulb,
+  PenTool,
+  Check,
+  ChevronRight,
+  SlidersHorizontal,
 } from 'lucide-react'
 import type {
   AgentId,
@@ -26,6 +35,7 @@ import type {
   WorkspaceFileEntry,
 } from '../types'
 import { ModelPickerPill } from './ModelPickerPill'
+import { SketchPadModal } from './SketchPadModal'
 
 export type SlashCmdId =
   | 'arena'
@@ -47,6 +57,32 @@ const SLASH_COMMANDS: Array<{
   { id: 'clear', cmd: '/clear', label: '清空输入框', hint: '清空当前草稿与附件' },
 ]
 
+const APPROVAL_POLICIES: Array<{
+  mode: ExecutionMode
+  title: string
+  desc: string
+  shortLabel: string
+}> = [
+  {
+    mode: 'safe',
+    shortLabel: '只读规划',
+    title: '只读规划（最安全）',
+    desc: '仅阅读与分析，禁止修改文件或执行写入命令',
+  },
+  {
+    mode: 'edit',
+    shortLabel: '按需批准',
+    title: '按需批准（推荐 · 受控可写）',
+    desc: '写入文件或运行命令前弹批准卡片由你确认（支持「允许本次 / 本轮全放 / 拒绝」）',
+  },
+  {
+    mode: 'auto',
+    shortLabel: '完全自动',
+    title: '完全自动（高速执行）',
+    desc: '自动放行读写与命令（本地自动建快照 / 云端自动校验回传）',
+  },
+]
+
 export interface ComposerProps {
   value: string
   attachments: AttachmentItem[]
@@ -59,6 +95,7 @@ export interface ComposerProps {
   onOpenSkillsPanel?: () => void
   isRunning: boolean
   execMode: ExecutionMode
+  onChangeExecMode?: (mode: ExecutionMode) => void
   targetLabel: string
   activeAgent: AgentId
   arenaMode?: boolean
@@ -94,11 +131,10 @@ interface SpeechRecognitionLike {
 }
 
 /**
- * 旗舰多模态悬浮输入框：
- * - 自动高度同步（模板插入即展开）
- * - `/` Notion 风格斜杠命令菜单 + `@file` 工作区文件联想
- * - `Ctrl+V` 贴图 + 可视化窗口截屏标注 + 语音听写 + 多模态（图/PDF/音视频）可点击附件条
- * - 可写模式醒目安全提示边框
+ * 极简旗舰多模态悬浮输入框（融合 Codex 统一 `+` 浮层 / `🛡️` 审批护盾 与 AGY 原生命令 / Skills）
+ * - 左下角仅保留 `+`（文件/截屏/目标/计划/绘图/@引用/快捷 Skills）与 `🛡️`（三档执行与审批策略）
+ * - 右下角仅保留无边框 `ModelPickerPill` + 语音听写 + 圆形发送/停止按钮
+ * - 支持 `/` 命令与本机 Skills、`@file` 文件联想、`Ctrl+V` 贴图、`Ctrl+U` 传文件、手绘白板草图
  */
 export function Composer({
   value,
@@ -112,6 +148,7 @@ export function Composer({
   onOpenSkillsPanel,
   isRunning,
   execMode,
+  onChangeExecMode,
   targetLabel,
   activeAgent,
   arenaMode = false,
@@ -141,8 +178,11 @@ export function Composer({
   const [slashIdx, setSlashIdx] = useState(0)
   const [listening, setListening] = useState(false)
   const [voiceError, setVoiceError] = useState<string | null>(null)
+  const [plusOpen, setPlusOpen] = useState(false)
+  const [shieldOpen, setShieldOpen] = useState(false)
+  const [sketchOpen, setSketchOpen] = useState(false)
 
-  // 输入值变化（包括从模板库或子智能体引用插入）时自动调整高度
+  // 输入值变化时自动调整高度
   useEffect(() => {
     const el = textareaRef.current
     if (!el) return
@@ -150,8 +190,39 @@ export function Composer({
     el.style.height = `${Math.min(el.scrollHeight, 196)}px`
   }, [value])
 
+  const handlePickFiles = useCallback(async () => {
+    if (!window.aiDesk) return
+    const picked = await window.aiDesk.pickAttachments()
+    if (picked.length > 0) onAddAttachments(picked)
+  }, [onAddAttachments])
+
+  // 全局绑定 Ctrl+U 上传文件 + Escape 关闭浮层
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && (plusOpen || shieldOpen)) {
+        setPlusOpen(false)
+        setShieldOpen(false)
+        return
+      }
+      if (
+        !sketchOpen &&
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'u'
+      ) {
+        e.preventDefault()
+        setPlusOpen(false)
+        setShieldOpen(false)
+        void handlePickFiles()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [plusOpen, shieldOpen, sketchOpen, handlePickFiles])
+
   const slashCandidates = useMemo(() => {
-    if (!value.startsWith('/') || value.includes('\n')) return []
+    if (!value.startsWith('/') || /\s/.test(value)) return []
     const q = value.slice(1).trim().toLowerCase()
     const builtin = SLASH_COMMANDS.filter(
       (c) => c.cmd.slice(1).includes(q) || c.label.toLowerCase().includes(q),
@@ -164,7 +235,6 @@ export function Composer({
       hint: c.hint,
     }))
 
-    // P1-2：补齐 AGY 官方原生斜杠命令（/goal /plan /compact /schedule /boost /grill-me /learn /teamwork 等）
     const matchedAgyCmds =
       activeAgent === 'agy'
         ? agyCommands
@@ -214,8 +284,24 @@ export function Composer({
       .slice(0, 8)
   }, [mentionQuery, workspaceFiles])
 
+  const activeSkillIds = useMemo(
+    () => new Set(activeSkills.map((s) => s.id)),
+    [activeSkills],
+  )
+  const quickSkills = useMemo(() => availableSkills.slice(0, 5), [availableSkills])
+
   useEffect(() => setMentionIdx(0), [mentionQuery])
   useEffect(() => setSlashIdx(0), [value])
+
+  const focusEnd = (nextLen: number) => {
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (el) {
+        el.focus()
+        el.setSelectionRange(nextLen, nextLen)
+      }
+    })
+  }
 
   const handleTextChange = (next: string) => {
     onChange(next)
@@ -223,6 +309,27 @@ export function Composer({
     const beforeCursor = next.slice(0, cursor)
     const match = beforeCursor.match(/(?:^|\s)@([^\s@]*)$/)
     setMentionQuery(match ? match[1] : null)
+  }
+
+  const insertPrefixCommand = (prefix: '/goal ' | '/plan ') => {
+    setPlusOpen(false)
+    const trimmed = value.trimStart()
+    const next = trimmed.startsWith(prefix.trim())
+      ? value
+      : trimmed.length > 0
+        ? `${prefix}${trimmed}`
+        : prefix
+    onChange(next)
+    setMentionQuery(null)
+    focusEnd(next.length)
+  }
+
+  const triggerMentionInsert = () => {
+    setPlusOpen(false)
+    const next = value && !/\s$/.test(value) ? `${value} @` : `${value}@`
+    onChange(next)
+    setMentionQuery('')
+    focusEnd(next.length)
   }
 
   const selectMention = (relPath: string) => {
@@ -238,8 +345,9 @@ export function Composer({
 
   const runSlashItem = (item: (typeof slashCandidates)[number]) => {
     if (item.kind === 'agy_cmd') {
-      onChange(`/${item.cmdName} `)
-      textareaRef.current?.focus()
+      const next = `/${item.cmdName} `
+      onChange(next)
+      focusEnd(next.length)
       return
     }
     onChange('')
@@ -270,12 +378,6 @@ export function Composer({
       saved.push(att)
     }
     if (saved.length > 0) onAddAttachments(saved)
-  }
-
-  const handlePickFiles = async () => {
-    if (!window.aiDesk) return
-    const picked = await window.aiDesk.pickAttachments()
-    if (picked.length > 0) onAddAttachments(picked)
   }
 
   const toggleVoice = () => {
@@ -381,6 +483,8 @@ export function Composer({
 
   const canSend = (value.trim().length > 0 || attachments.length > 0) && !isRunning
   const isWritable = execMode !== 'safe'
+  const activePolicy =
+    APPROVAL_POLICIES.find((p) => p.mode === execMode) || APPROVAL_POLICIES[0]
 
   return (
     <div className="relative shrink-0 border-t border-stone-100 bg-white/95 px-4 py-3 backdrop-blur-md dark:border-zinc-800/80 dark:bg-[#0D0D10]/95">
@@ -601,22 +705,330 @@ export function Composer({
             onChange={(e) => handleTextChange(e.target.value)}
             onPaste={(e) => void handlePaste(e)}
             onKeyDown={handleKeyDown}
-            placeholder={`向 ${targetLabel} 提问…（输入 / 调命令，@ 引文件，Ctrl+V 贴图，或拖拽任意文件到窗口）`}
+            placeholder={`向 ${targetLabel} 提问…（/ 命令，@ 引用文件，Ctrl+V 贴图，Ctrl+U 上传）`}
             className="max-h-48 w-full resize-none bg-transparent text-[14px] leading-relaxed text-stone-900 placeholder:text-stone-400 focus:outline-none dark:text-zinc-100 dark:placeholder:text-zinc-500"
           />
 
-          {/* 底部多模态工具条（左侧 + 与 ✦ 模型·思考强度 胶囊，精准对齐 Antigravity 手感） */}
+          {/* 极简 Codex 风格底部操作行：左（+ 统一浮层 + 🛡️ 审批护盾）| 右（模型胶囊 + 语音 + 发送圆钮） */}
           <div className="mt-2 flex items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1">
-              <button
-                type="button"
-                onClick={() => void handlePickFiles()}
-                title="附加图片、PDF、音视频或代码文件"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              >
-                <Plus className="h-4 w-4" />
-              </button>
+            {/* 左侧操作组 */}
+            <div className="flex items-center gap-1">
+              {/* 1. `+` Codex 统一添加/技能浮层 */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShieldOpen(false)
+                    setPlusOpen((v) => !v)
+                  }}
+                  title="添加文件、截屏、目标、计划、手绘草图或快捷启用技能 (Ctrl+U 传文件)"
+                  className={`relative inline-flex h-8 w-8 items-center justify-center rounded-full transition ${
+                    plusOpen
+                      ? 'bg-stone-200/90 text-stone-950 dark:bg-zinc-800 dark:text-zinc-100'
+                      : 'text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
+                  }`}
+                >
+                  <Plus
+                    className={`h-4 w-4 transition-transform duration-150 ${
+                      plusOpen ? 'rotate-45' : ''
+                    }`}
+                  />
+                  {activeSkills.length > 0 && !plusOpen && (
+                    <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-violet-500" />
+                  )}
+                </button>
 
+                {plusOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-30"
+                      onClick={() => setPlusOpen(false)}
+                    />
+                    <div className="absolute bottom-full left-0 z-40 mb-2.5 w-72 max-w-[90vw] overflow-hidden rounded-2xl border border-stone-200/90 bg-white/98 p-1.5 shadow-2xl backdrop-blur-md dark:border-zinc-700/85 dark:bg-[#16161A]/98">
+                      {/* 分组一：添加 */}
+                      <div className="px-2.5 pb-1 pt-1 text-[10.5px] font-semibold tracking-wide text-stone-400 dark:text-zinc-500">
+                        添加
+                      </div>
+                      <div className="space-y-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPlusOpen(false)
+                            void handlePickFiles()
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs text-stone-700 transition hover:bg-stone-100 dark:text-zinc-200 dark:hover:bg-zinc-800/80"
+                        >
+                          <span className="flex items-center gap-2.5 font-medium">
+                            <Paperclip className="h-3.5 w-3.5 text-stone-500 dark:text-zinc-400" />
+                            文件和文件夹
+                          </span>
+                          <span className="rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] text-stone-400 dark:bg-zinc-800 dark:text-zinc-500">
+                            Ctrl+U
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPlusOpen(false)
+                            onOpenCaptureModal()
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-stone-700 transition hover:bg-stone-100 dark:text-zinc-200 dark:hover:bg-zinc-800/80"
+                        >
+                          <Camera className="h-3.5 w-3.5 text-stone-500 dark:text-zinc-400" />
+                          <span>截屏与红框标注</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => insertPrefixCommand('/goal ')}
+                          className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-stone-100 dark:hover:bg-zinc-800/80"
+                        >
+                          <Target className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-stone-800 dark:text-zinc-100">
+                              目标
+                            </div>
+                            <div className="text-[10.5px] text-stone-400 dark:text-zinc-500">
+                              设置要持续追求的目标
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => insertPrefixCommand('/plan ')}
+                          className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-stone-100 dark:hover:bg-zinc-800/80"
+                        >
+                          <Lightbulb className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400" />
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-stone-800 dark:text-zinc-100">
+                              计划
+                            </div>
+                            <div className="text-[10.5px] text-stone-400 dark:text-zinc-500">
+                              使用「计划」分步规划
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPlusOpen(false)
+                            setSketchOpen(true)
+                          }}
+                          className="flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-stone-100 dark:hover:bg-zinc-800/80"
+                        >
+                          <PenTool className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-stone-800 dark:text-zinc-100">
+                              绘图
+                            </div>
+                            <div className="text-[10.5px] text-stone-400 dark:text-zinc-500">
+                              绘制手绘草图附给 AI
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={triggerMentionInsert}
+                          className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-stone-700 transition hover:bg-stone-100 dark:text-zinc-200 dark:hover:bg-zinc-800/80"
+                        >
+                          <span className="flex items-center gap-2.5">
+                            <AtSign className="h-3.5 w-3.5 text-stone-500 dark:text-zinc-400" />
+                            引用工作区文件
+                          </span>
+                          <span className="font-mono text-[10px] text-stone-400 dark:text-zinc-500">
+                            @
+                          </span>
+                        </button>
+                      </div>
+
+                      {/* 分组二：技能与插件 */}
+                      <div className="my-1.5 border-t border-stone-100 dark:border-zinc-800/90" />
+                      <div className="flex items-center justify-between px-2.5 pb-1 text-[10.5px] font-semibold tracking-wide text-stone-400 dark:text-zinc-500">
+                        <span>技能与插件</span>
+                        {activeSkills.length > 0 && (
+                          <span className="font-mono text-[10px] text-violet-500 dark:text-violet-400">
+                            已启用 {activeSkills.length}
+                          </span>
+                        )}
+                      </div>
+
+                      {quickSkills.length > 0 ? (
+                        <div className="space-y-0.5">
+                          {quickSkills.map((sk) => {
+                            const isActive = activeSkillIds.has(sk.id)
+                            return (
+                              <button
+                                key={sk.id}
+                                type="button"
+                                onClick={() => onToggleSkill?.(sk)}
+                                title={sk.description || sk.path}
+                                className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition ${
+                                  isActive
+                                    ? 'bg-violet-50/90 text-violet-800 dark:bg-violet-500/15 dark:text-violet-200'
+                                    : 'text-stone-700 hover:bg-stone-100 dark:text-zinc-300 dark:hover:bg-zinc-800/80'
+                                }`}
+                              >
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <Sparkles
+                                    className={`h-3.5 w-3.5 shrink-0 ${
+                                      isActive
+                                        ? 'text-violet-600 dark:text-violet-400'
+                                        : 'text-stone-400 dark:text-zinc-500'
+                                    }`}
+                                  />
+                                  <span className="truncate font-medium">
+                                    {sk.name || sk.slug}
+                                  </span>
+                                </div>
+                                {isActive && (
+                                  <Check className="h-3.5 w-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+                                )}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      ) : (
+                        <div className="px-2.5 py-1.5 text-[11px] text-stone-400 dark:text-zinc-500">
+                          暂未扫描到本机 Skill
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPlusOpen(false)
+                          onOpenSkillsPanel?.()
+                        }}
+                        className="mt-1 flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 dark:text-zinc-300 dark:hover:bg-zinc-800/80 dark:hover:text-zinc-100"
+                      >
+                        <span className="flex items-center gap-2">
+                          <SlidersHorizontal className="h-3.5 w-3.5 text-stone-400" />
+                          管理全部技能 / MCP 插件…
+                        </span>
+                        <ChevronRight className="h-3.5 w-3.5 text-stone-400" />
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* 2. `🛡️` Codex 风格执行与审批护盾按钮 */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlusOpen(false)
+                    setShieldOpen((v) => !v)
+                  }}
+                  title={`当前执行策略：${activePolicy.title}\n${activePolicy.desc}\n点击切换权限模式`}
+                  className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition ${
+                    execMode === 'safe'
+                      ? shieldOpen
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                        : 'text-emerald-600 hover:bg-stone-200/70 dark:text-emerald-400 dark:hover:bg-zinc-800'
+                      : execMode === 'edit'
+                        ? shieldOpen
+                          ? 'bg-amber-500/20 text-amber-700 dark:bg-amber-400/25 dark:text-amber-300'
+                          : 'bg-amber-500/10 text-amber-600 hover:bg-amber-500/20 dark:bg-amber-400/15 dark:text-amber-400 dark:hover:bg-amber-400/25'
+                        : shieldOpen
+                          ? 'bg-indigo-500/20 text-indigo-700 dark:bg-indigo-400/25 dark:text-indigo-300'
+                          : 'bg-indigo-500/10 text-indigo-600 hover:bg-indigo-500/20 dark:bg-indigo-400/15 dark:text-indigo-400 dark:hover:bg-indigo-400/25'
+                  }`}
+                >
+                  {execMode === 'safe' ? (
+                    <ShieldCheck className="h-4 w-4" />
+                  ) : execMode === 'edit' ? (
+                    <ShieldAlert className="h-4 w-4" />
+                  ) : (
+                    <Zap className="h-4 w-4" />
+                  )}
+                </button>
+
+                {shieldOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-30"
+                      onClick={() => setShieldOpen(false)}
+                    />
+                    <div className="absolute bottom-full left-0 z-40 mb-2.5 w-80 max-w-[92vw] overflow-hidden rounded-2xl border border-stone-200/90 bg-white/98 p-1.5 shadow-2xl backdrop-blur-md dark:border-zinc-700/85 dark:bg-[#16161A]/98">
+                      <div className="px-2.5 pb-1.5 pt-1 text-[10.5px] font-semibold tracking-wide text-stone-400 dark:text-zinc-500">
+                        执行与审批策略
+                      </div>
+                      <div className="space-y-1">
+                        {APPROVAL_POLICIES.map((pol) => {
+                          const selected = execMode === pol.mode
+                          const disabled = !onChangeExecMode
+                          return (
+                            <button
+                              key={pol.mode}
+                              type="button"
+                              disabled={disabled}
+                              onClick={() => {
+                                onChangeExecMode?.(pol.mode)
+                                setShieldOpen(false)
+                              }}
+                              className={`flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition ${
+                                selected
+                                  ? pol.mode === 'edit'
+                                    ? 'bg-amber-50/90 dark:bg-amber-500/12'
+                                    : pol.mode === 'auto'
+                                      ? 'bg-indigo-50/90 dark:bg-indigo-500/12'
+                                      : 'bg-stone-100/95 dark:bg-zinc-800/90'
+                                  : 'hover:bg-stone-50 dark:hover:bg-zinc-800/60'
+                              } ${disabled ? 'cursor-default opacity-80' : ''}`}
+                            >
+                              <span
+                                className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-lg ${
+                                  pol.mode === 'safe'
+                                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                    : pol.mode === 'edit'
+                                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                      : 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400'
+                                }`}
+                              >
+                                {pol.mode === 'safe' ? (
+                                  <ShieldCheck className="h-3.5 w-3.5" />
+                                ) : pol.mode === 'edit' ? (
+                                  <ShieldAlert className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Zap className="h-3.5 w-3.5" />
+                                )}
+                              </span>
+
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold text-stone-800 dark:text-zinc-100">
+                                    {pol.title}
+                                  </span>
+                                  {selected && (
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-stone-900 dark:text-zinc-100" />
+                                  )}
+                                </div>
+                                <p className="mt-0.5 text-[11px] leading-snug text-stone-500 dark:text-zinc-400">
+                                  {pol.desc}
+                                </p>
+                              </div>
+                            </button>
+                          )
+                        })}
+                      </div>
+                      {arenaMode && !onChangeExecMode && (
+                        <div className="mt-1 border-t border-stone-100 px-2.5 pt-1.5 text-[10.5px] text-stone-400 dark:border-zinc-800 dark:text-zinc-500">
+                          Arena 竞技场权限由上方「隔离并行编码」开关控制
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* 右侧极简组：无边框模型胶囊 + 语音听写 + 圆形发送/停止 */}
+            <div className="flex items-center gap-1.5">
               {!arenaMode && onChangeModelEffort && (
                 <ModelPickerPill
                   agentId={activeAgent}
@@ -625,84 +1037,38 @@ export function Composer({
                   catalog={modelsCatalog}
                   quotaInfo={quotaInfo}
                   loading={modelsLoading}
+                  align="right"
                   onRefresh={() => onRefreshModels?.()}
                   onOpenQuota={onOpenQuota}
                   onChange={onChangeModelEffort}
                 />
               )}
 
-              <span className="mx-0.5 h-3.5 w-px bg-stone-200 dark:bg-zinc-800" />
-
-              <button
-                type="button"
-                onClick={onOpenSkillsPanel}
-                title={`管理与装入本机全部 Skills（当前已扫描 ${availableSkills.length} 个，或直接输入 / 搜索）`}
-                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] transition ${
-                  activeSkills.length > 0
-                    ? 'bg-violet-50 font-medium text-violet-700 dark:bg-violet-500/15 dark:text-violet-300'
-                    : 'text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5 text-violet-500" />
-                <span className="hidden sm:inline">
-                  技能{activeSkills.length > 0 ? ` (${activeSkills.length})` : ''}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenCaptureModal}
-                title="选择屏幕或应用窗口，支持框选裁切与红框圈注后提问"
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              >
-                <Camera className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">截屏/标注</span>
-              </button>
-
               <button
                 type="button"
                 onClick={toggleVoice}
                 title={listening ? '点击停止语音听写' : '语音听写输入（中文）'}
-                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] transition ${
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition ${
                   listening
-                    ? 'bg-rose-50 font-medium text-rose-600 dark:bg-rose-500/20 dark:text-rose-300'
+                    ? 'bg-rose-500/15 text-rose-600 dark:bg-rose-500/20 dark:text-rose-300'
                     : 'text-stone-500 hover:bg-stone-200/70 hover:text-stone-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
                 }`}
               >
                 {listening ? (
-                  <MicOff className="h-3.5 w-3.5 animate-pulse" />
+                  <MicOff className="h-4 w-4 animate-pulse" />
                 ) : (
-                  <Mic className="h-3.5 w-3.5" />
+                  <Mic className="h-4 w-4" />
                 )}
-                <span className="hidden md:inline">{listening ? '聆听中…' : '语音'}</span>
               </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  handleTextChange(value ? `${value} @` : '@')
-                  textareaRef.current?.focus()
-                }}
-                title="输入 @ 引用工作区文件"
-                className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11.5px] text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              >
-                <AtSign className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <span className="hidden lg:inline text-[11px] text-stone-400 dark:text-zinc-500">
-                目标：<strong className="font-medium text-stone-600 dark:text-zinc-300">{targetLabel}</strong>
-              </span>
 
               {isRunning ? (
                 <button
                   type="button"
                   onClick={onStop}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-stone-900 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-stone-700 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-white"
+                  title="停止生成"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-stone-900 text-white shadow-xs transition hover:bg-stone-700 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
                 >
                   <Square className="h-3 w-3 fill-current" />
-                  停止
                 </button>
               ) : (
                 <button
@@ -713,7 +1079,7 @@ export function Composer({
                   }}
                   disabled={!canSend}
                   title="发送（Enter）"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-stone-900 text-white transition hover:bg-stone-700 disabled:cursor-not-allowed disabled:bg-stone-200 disabled:text-stone-400 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-white dark:disabled:bg-zinc-800 dark:disabled:text-zinc-600"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-stone-900 text-white shadow-xs transition hover:bg-stone-700 disabled:cursor-not-allowed disabled:bg-stone-200 disabled:text-stone-400 disabled:shadow-none dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white dark:disabled:bg-zinc-800 dark:disabled:text-zinc-600"
                 >
                   <ArrowUp className="h-4 w-4" />
                 </button>
@@ -722,6 +1088,13 @@ export function Composer({
           </div>
         </div>
       </div>
+
+      {/* 手绘草图弹窗（通过 + -> 绘图 唤起） */}
+      <SketchPadModal
+        open={sketchOpen}
+        onClose={() => setSketchOpen(false)}
+        onSaved={(att) => onAddAttachments([att])}
+      />
     </div>
   )
 }

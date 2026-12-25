@@ -216,7 +216,13 @@ export default function App() {
   // 本机 CLI 健康、工作区文件与本机技能库
   const [agentsHealth, setAgentsHealth] = useState<
     Record<AgentId, AgentHealthInfo | undefined>
-  >({ agy: undefined, codex: undefined, claude: undefined, gemini: undefined })
+  >({
+    agy: undefined,
+    codex: undefined,
+    claude: undefined,
+    gemini: undefined,
+    kiro: undefined,
+  })
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([])
   const [availableSkills, setAvailableSkills] = useState<SkillItem[]>([])
   const [activeSkills, setActiveSkills] = useState<SkillItem[]>([])
@@ -241,7 +247,7 @@ export default function App() {
   // 右侧精简专业工作台状态（默认直达「文件」视图，拒绝多余概览层级）
   const [studioOpen, setStudioOpen] = useState(() => window.innerWidth >= 1120)
   const [studioTab, setStudioTab] = useState<DrawerTab>('files')
-  const [studioWidth, setStudioWidth] = useState(352)
+  const [studioWidth, setStudioWidth] = useState(392)
   const [manualArtifacts, setManualArtifacts] = useState<ArtifactItem[]>([])
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null)
   const [rawLogs, setRawLogs] = useState<string[]>([])
@@ -316,6 +322,7 @@ export default function App() {
       codex: undefined,
       claude: undefined,
       gemini: undefined,
+      kiro: undefined,
     }
     for (const item of list) map[item.id] = item
     setAgentsHealth(map)
@@ -2722,6 +2729,16 @@ export default function App() {
             }}
             isRunning={isCurrentRunning}
             execMode={arenaMode ? (arenaIsolatedCoding ? 'edit' : 'safe') : activeThread?.mode || 'safe'}
+            onChangeExecMode={
+              arenaMode
+                ? undefined
+                : (nextMode) =>
+                    updateActiveThread((th) => ({
+                      ...th,
+                      mode: nextMode,
+                      updatedAt: Date.now(),
+                    }))
+            }
             targetLabel={composerTargetLabel}
             activeAgent={activeAgentId}
             arenaMode={arenaMode}

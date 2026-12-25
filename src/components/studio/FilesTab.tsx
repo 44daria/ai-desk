@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   FileText,
   FileImage,
@@ -95,9 +95,11 @@ export function FilesTab({
   const [mdRawMode, setMdRawMode] = useState(false)
   const isCloudWorkspace = /^gdrive:\/\//i.test(workspace || '')
   const [browseUri, setBrowseUri] = useState(workspace)
+  const loadSeqRef = useRef(0)
 
   useEffect(() => {
     setBrowseUri(workspace)
+    setSelectedFile(null)
   }, [workspace])
 
   const effectiveCwd = isCloudWorkspace ? browseUri || workspace : workspace
@@ -105,6 +107,7 @@ export function FilesTab({
   const loadFiles = useCallback(
     async (forceRefresh = false) => {
       if (!effectiveCwd || !window.aiDesk) return
+      const seq = ++loadSeqRef.current
       setLoading(true)
       setListError(null)
       try {
@@ -114,12 +117,18 @@ export function FilesTab({
               refresh: forceRefresh,
             })
           : await window.aiDesk.listWorkspaceFiles(effectiveCwd)
-        setEntries(list)
+        if (seq === loadSeqRef.current) {
+          setEntries(list)
+        }
       } catch (err) {
-        setEntries([])
-        setListError(err instanceof Error ? err.message : '加载目录失败')
+        if (seq === loadSeqRef.current) {
+          setEntries([])
+          setListError(err instanceof Error ? err.message : '加载目录失败')
+        }
       } finally {
-        setLoading(false)
+        if (seq === loadSeqRef.current) {
+          setLoading(false)
+        }
       }
     },
     [effectiveCwd, isCloudWorkspace],

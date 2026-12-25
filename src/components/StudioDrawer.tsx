@@ -131,7 +131,7 @@ export function StudioDrawer(props: StudioDrawerProps) {
                 type="button"
                 onClick={() => onChangeTab(item.id)}
                 title={item.title}
-                className={`relative inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition ${
+                className={`relative inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium transition ${
                   isActive
                     ? 'bg-stone-900 text-white shadow-2xs dark:bg-zinc-100 dark:text-zinc-900'
                     : 'text-stone-600 hover:bg-stone-200/60 hover:text-stone-900 dark:text-zinc-400 dark:hover:bg-zinc-800/70 dark:hover:text-zinc-100'

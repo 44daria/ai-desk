@@ -22,9 +22,9 @@ const { isPathSameOrInside, isSafeExistingLocalPath } = require('./pathSafety.cj
 
 const pkgVersion = (() => {
   try {
-    return require('../package.json').version || '0.3.1'
+    return require('../package.json').version || '0.3.2'
   } catch {
-    return '0.3.1'
+    return '0.3.2'
   }
 })()
 const DEFAULT_HOST = '127.0.0.1'
@@ -59,8 +59,8 @@ function seedAllowedWorkspaceRoots() {
   }
 }
 
-function isAuthorizedRequest(req) {
-  const token = String(req.headers['x-aidesk-token'] || '')
+function safeTokenEquals(candidate) {
+  const token = String(candidate || '')
   if (!token || token.length !== SERVER_AUTH_TOKEN.length) return false
   try {
     return crypto.timingSafeEqual(
@@ -70,6 +70,32 @@ function isAuthorizedRequest(req) {
   } catch {
     return false
   }
+}
+
+function parseCookieToken(req) {
+  const raw = String(req.headers.cookie || '')
+  if (!raw) return ''
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx <= 0) continue
+    const k = part.slice(0, idx).trim()
+    if (k === 'ai_desk_sid') {
+      return decodeURIComponent(part.slice(idx + 1).trim())
+    }
+  }
+  return ''
+}
+
+function isAuthorizedHeader(req) {
+  return safeTokenEquals(req.headers['x-aidesk-token'])
+}
+
+function isAuthorizedBrowserRead(req, parsedUrl) {
+  if (isAuthorizedHeader(req)) return true
+  if (safeTokenEquals(parseCookieToken(req))) return true
+  const qToken = parsedUrl?.searchParams?.get('token') || ''
+  if (safeTokenEquals(qToken)) return true
+  return false
 }
 
 function normalizeRevealTarget(rawTarget) {
@@ -134,12 +160,18 @@ function broadcastSseEvent(payload) {
   }
 }
 
-function setCorsHeaders(req, res) {
+function setCorsHeaders(req, res, allowCors = true) {
+  if (!allowCors) return
   const origin = req.headers.origin || ''
-  if (
-    /^http:\/\/127\.0\.0\.1(?::\d+)?$/i.test(origin) ||
-    /^http:\/\/localhost(?::\d+)?$/i.test(origin)
-  ) {
+  const allowedOrigins = new Set([
+    `http://127.0.0.1:${activePort}`,
+    `http://localhost:${activePort}`,
+  ])
+  if (process.argv.includes('--dev')) {
+    allowedOrigins.add('http://127.0.0.1:5173')
+    allowedOrigins.add('http://localhost:5173')
+  }
+  if (allowedOrigins.has(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin)
     res.setHeader('Vary', 'Origin')
   }
@@ -241,17 +273,18 @@ function rewriteAttachmentAssetUrl(att) {
 async function handleApiRequest(req, res, parsedUrl, distDir) {
   const pathname = parsedUrl.pathname
   const method = req.method || 'GET'
+  const isApiRoute = pathname.startsWith('/api/')
 
-  setCorsHeaders(req, res)
+  // P1-1：绝不对注入令牌的 HTML 页面输出 CORS 头，仅允许同端口 API 路由响应严格 CORS
+  setCorsHeaders(req, res, isApiRoute)
   if (method === 'OPTIONS') {
     res.writeHead(204)
     res.end()
     return true
   }
 
-  // 1. 健康检查（公开，绝不暴露 GEMINI_API_KEY 或 SERVER_AUTH_TOKEN）
+  // 1. 健康检查（唯一公开端点：绝不暴露 GEMINI_API_KEY、SERVER_AUTH_TOKEN 或本机敏感路径）
   if (pathname === '/api/health' && method === 'GET') {
-    const draftsCfg = draftsEngine.getDraftsConfig()
     sendJson(res, 200, {
       ok: true,
       version: pkgVersion,
@@ -259,28 +292,29 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
       url: `http://${DEFAULT_HOST}:${activePort}`,
       port: activePort,
       geminiApiConfigured: geminiApi.hasGeminiApiKey(),
-      defaultDraftsDir: draftsCfg.defaultDir,
-      draftsDirExists: draftsCfg.exists,
       authProtected: true,
       timestamp: Date.now(),
     })
     return true
   }
 
-  // P0-6 安全鉴权网关：所有 POST 写/执行接口与敏感读取接口均要求校验 X-AiDesk-Token
-  const requiresAuth =
-    pathname.startsWith('/api/') &&
-    (method !== 'GET' ||
-      pathname === '/api/threads' ||
-      pathname === '/api/projects' ||
-      pathname === '/api/logs/info')
-  if (requiresAuth && !isAuthorizedRequest(req)) {
-    runtimeLog.warn('localServer', `Rejected unauthorized request: ${method} ${pathname}`)
-    sendJson(res, 401, {
-      ok: false,
-      error: '未授权请求：缺少或无效的 X-AiDesk-Token 会话令牌',
-    })
-    return true
+  // P0-6 安全鉴权网关（Default-Deny）：除 /api/health 外全部 /api/* 默认拦截
+  // - 全部写/执行/数据接口强制校验 X-AiDesk-Token 请求头（彻底阻断 CSRF 与未授权截屏/读文件）
+  // - 仅浏览器原生标签（EventSource /api/stream 与 <img>/<video>/<iframe> /api/asset）额外接受 SameSite=Strict HttpOnly Cookie
+  if (isApiRoute) {
+    const isBrowserTagStreamOrAsset =
+      method === 'GET' && (pathname === '/api/stream' || pathname === '/api/asset')
+    const authorized = isBrowserTagStreamOrAsset
+      ? isAuthorizedBrowserRead(req, parsedUrl)
+      : isAuthorizedHeader(req)
+    if (!authorized) {
+      runtimeLog.warn('localServer', `Rejected unauthorized request: ${method} ${pathname}`)
+      sendJson(res, 401, {
+        ok: false,
+        error: '未授权请求：缺少或无效的 X-AiDesk-Token 会话令牌',
+      })
+      return true
+    }
   }
 
   // 2. 专用 Gemini 多模态图文直连 SSE 接口（直读 process.env.GEMINI_API_KEY）
@@ -746,7 +780,7 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
       )
       return true
     }
-    allowWorkspaceRoot(cwd)
+    // P0-1 安全修正：绝不在 GET 请求中擅自扩展 allowedWorkspaceRoots 白名单（仅由显式鉴权 POST 注册）
     sendJson(res, 200, await workspaceEngine.listWorkspaceFiles(cwd))
     return true
   }
@@ -910,7 +944,7 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
 
   const ext = path.extname(finalFile).toLowerCase()
   if (ext === '.html') {
-    // P0-6：向同源 index.html 注入本次启动的随机会话令牌，供浏览器模式自动鉴权
+    // P0-6 + P1-1：向同源 index.html 注入本次启动的随机会话令牌，并下发 HttpOnly SameSite=Strict Cookie 供 <img>/EventSource 鉴权
     let html = fs.readFileSync(finalFile, 'utf8')
     const tokenScript = `<script>window.__AI_DESK_TOKEN__=${JSON.stringify(SERVER_AUTH_TOKEN)};</script>`
     if (html.includes('</head>')) {
@@ -921,6 +955,7 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     res.writeHead(200, {
       'Content-Type': MIME_MAP['.html'],
       'Cache-Control': 'no-store',
+      'Set-Cookie': `ai_desk_sid=${SERVER_AUTH_TOKEN}; HttpOnly; SameSite=Strict; Path=/`,
     })
     res.end(html)
     return true

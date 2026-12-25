@@ -7,8 +7,14 @@ const MAX_LOG_BYTES = 2 * 1024 * 1024
 function redactSecrets(text) {
   return String(text || '')
     .replace(/AIzaSy[0-9A-Za-z_-]{20,}/g, '[REDACTED_GEMINI_KEY]')
+    .replace(/GOCSPX-[0-9A-Za-z_-]{16,}/g, '[REDACTED_OAUTH_SECRET]')
+    .replace(/ya29\.[0-9A-Za-z._-]{20,}/g, '[REDACTED_OAUTH_TOKEN]')
+    .replace(/gh[pousr]_[0-9A-Za-z_]{20,}/g, '[REDACTED_GH_TOKEN]')
     .replace(/sk-[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
-    .replace(/(access_token|refresh_token|client_secret)["']?\s*[:=]\s*["']?[^\s"',}]+/gi, '$1=[REDACTED]')
+    .replace(
+      /(access_token|refresh_token|client_secret|x-aidesk-token|ai_desk_sid)["']?\s*[:=]\s*["']?[^\s"',;}]+/gi,
+      '$1=[REDACTED]',
+    )
 }
 
 let customLogRoot = null

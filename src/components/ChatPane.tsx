@@ -28,6 +28,8 @@ import {
   ArrowDown,
   ArrowUp,
   Save,
+  Terminal,
+  FileEdit,
 } from 'lucide-react'
 import type {
   ActivityStep,
@@ -36,6 +38,7 @@ import type {
   AttachmentItem,
   ChatMessage,
   PlanEntry,
+  ToolApprovalRequest,
 } from '../types'
 import { AGENTS, getAgentMeta } from '../types'
 import { MarkdownRenderer } from './MarkdownRenderer'
@@ -73,6 +76,272 @@ const STARTER_PROMPTS = [
   '帮我设计一个清爽 Apple 风格的交互式 HTML 番茄钟小组件（直接给我完整 HTML）',
   '把下面概念用大白话 + LaTeX 公式讲明白：注意力机制 $Attention(Q,K,V)$',
 ]
+
+function stripProseMarkdown(segment: string): string {
+  let text = segment
+  // Markdown 表格分隔行与管道符转换为制表符分隔，粘贴进 Word / PPT / 微信更干净
+  text = text.replace(
+    /^[ \t]*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?[ \t]*$/gm,
+    '',
+  )
+  text = text.replace(/^[ \t]*\|(.+)\|[ \t]*$/gm, (_m, inner: string) =>
+    inner
+      .split('|')
+      .map((cell) => cell.trim())
+      .join('\t'),
+  )
+  // 图片与链接
+  text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+  text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+  // 标题、引用、水平线、任务列表与无序列表
+  text = text.replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '')
+  text = text.replace(/^[ \t]*>[ \t]?/gm, '')
+  text = text.replace(/^[ \t]*(?:[-*_][ \t]*){3,}$/gm, '')
+  text = text.replace(
+    /^([ \t]*)[-*+][ \t]+\[([ xX])\][ \t]+/gm,
+    (_m, indent: string, mark: string) =>
+      `${indent}${mark.toLowerCase() === 'x' ? '☑ ' : '☐ '}`,
+  )
+  text = text.replace(/^([ \t]*)[-*+][ \t]+/gm, '$1• ')
+  // 行内代码与粗斜体/删除线
+  text = text.replace(/`([^`]+)`/g, '$1')
+  text = text.replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
+  text = text.replace(/\*\*([^*]+)\*\*/g, '$1')
+  text = text.replace(/~~([^~]+)~~/g, '$1')
+  text = text.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\*)/g, '$1$2')
+  text = text.replace(/(^|[^\w_])___([^_\n]+)___(?!_)/g, '$1$2')
+  text = text.replace(/(^|[^\w_])__([^_\n]+)__(?!_)/g, '$1$2')
+  text = text.replace(/(^|[^\w_])_([^_\n]+)_(?!_)/g, '$1$2')
+  // 去掉常见 Markdown 转义反斜杠
+  text = text.replace(/\\([\\`*_{}[\]()#+\-.!|>])/g, '$1')
+  return text
+}
+
+function stripMarkdownToPlainText(markdown: string): string {
+  if (!markdown) return ''
+  const normalized = markdown.replace(/\r\n/g, '\n')
+  const fenceRegex = /(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n[ \t]*\2[ \t]*(?=\n|$)/g
+  let lastIndex = 0
+  const parts: string[] = []
+  let match: RegExpExecArray | null
+
+  while ((match = fenceRegex.exec(normalized)) !== null) {
+    const leadingNewline = match[1] || ''
+    const codeBody = match[3] || ''
+    if (match.index > lastIndex) {
+      parts.push(stripProseMarkdown(normalized.slice(lastIndex, match.index)))
+    }
+    parts.push(`${leadingNewline}${codeBody}`)
+    lastIndex = fenceRegex.lastIndex
+  }
+
+  if (lastIndex < normalized.length) {
+    parts.push(
+      stripProseMarkdown(
+        normalized
+          .slice(lastIndex)
+          .replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*\n?/gm, ''),
+      ),
+    )
+  }
+
+  return parts.join('').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+function countReadableChars(text: string): number {
+  if (!text) return 0
+  return text.replace(/\s+/g, '').length
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.left = '-9999px'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      ta.remove()
+      return ok
+    } catch {
+      return false
+    }
+  }
+}
+
+function ToolApprovalCard({
+  approval,
+  isShortcutTarget,
+  onRespond,
+}: {
+  approval: ToolApprovalRequest
+  isShortcutTarget: boolean
+  onRespond?: (
+    approvalId: string,
+    decision: 'approve' | 'approve_session' | 'deny',
+  ) => void
+}) {
+  const isPending = approval.status === 'pending'
+  const isExec = approval.risk === 'exec'
+  const [argsExpanded, setArgsExpanded] = useState(isPending)
+
+  useEffect(() => {
+    if (!isPending) {
+      setArgsExpanded(false)
+    }
+  }, [isPending])
+
+  const argsLineCount = approval.argsPreview
+    ? approval.argsPreview.split(/\r?\n/).length
+    : 0
+
+  return (
+    <div
+      className={`min-w-0 max-w-full overflow-hidden rounded-2xl border transition ${
+        isPending
+          ? 'border-stone-300/95 bg-white shadow-sm ring-1 ring-amber-400/35 dark:border-zinc-700 dark:bg-zinc-900/95 dark:ring-amber-400/25'
+          : approval.status === 'deny'
+            ? 'border-rose-200/80 bg-rose-50/40 dark:border-rose-500/25 dark:bg-rose-950/15'
+            : 'border-emerald-200/80 bg-emerald-50/35 dark:border-emerald-500/25 dark:bg-emerald-950/15'
+      }`}
+    >
+      {/* 头部：类型图标 + 工具徽章 + 状态 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pt-3 pb-2">
+        <div className="flex min-w-0 max-w-full flex-1 items-center gap-2.5">
+          <span
+            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border ${
+              isPending
+                ? isExec
+                  ? 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300'
+                  : 'border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300'
+                : approval.status === 'deny'
+                  ? 'border-rose-200 bg-rose-100/70 text-rose-600 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300'
+                  : 'border-emerald-200 bg-emerald-100/70 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300'
+            }`}
+          >
+            {isExec ? (
+              <Terminal className="h-3.5 w-3.5" />
+            ) : (
+              <FileEdit className="h-3.5 w-3.5" />
+            )}
+          </span>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[12.5px] font-semibold text-stone-900 dark:text-zinc-100">
+                {isExec ? '请求执行命令' : '请求修改文件'}
+              </span>
+              <span className="rounded-md border border-stone-200 bg-stone-100 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-stone-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+                {approval.toolName}
+              </span>
+              <span
+                className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                  isExec
+                    ? 'bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300'
+                    : 'bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300'
+                }`}
+              >
+                {isExec ? '终端命令' : '文件写入'}
+              </span>
+            </div>
+            <p
+              title={approval.summary}
+              className="mt-0.5 truncate text-xs text-stone-600 dark:text-zinc-300"
+            >
+              {approval.summary}
+            </p>
+          </div>
+        </div>
+
+        {!isPending && (
+          <span
+            className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+              approval.status === 'deny'
+                ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+            }`}
+          >
+            {approval.status === 'deny'
+              ? '✕ 已拒绝'
+              : approval.status === 'approve_session'
+                ? '✓ 已允许（本轮自动放行）'
+                : '✓ 已批准执行'}
+          </span>
+        )}
+      </div>
+
+      {/* 可折叠命令 / 参数等宽预览盒（严格限高 + 内部横向滚动，永不溢出） */}
+      {approval.argsPreview && (
+        <div className="mx-3.5 mb-2.5 min-w-0 max-w-full overflow-hidden rounded-xl border border-stone-200/90 bg-stone-50/70 dark:border-zinc-800 dark:bg-zinc-950/70">
+          <button
+            type="button"
+            onClick={() => setArgsExpanded((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] font-medium text-stone-500 transition hover:bg-stone-100/80 hover:text-stone-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-200"
+          >
+            <span className="inline-flex items-center gap-1">
+              {argsExpanded ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" />
+              )}
+              <span>{isExec ? '命令与参数详情' : '写入参数预览'}</span>
+              <span className="font-mono text-[10px] opacity-70">
+                ({argsLineCount} 行)
+              </span>
+            </span>
+            <span className="text-[10.5px] opacity-80">
+              {argsExpanded ? '收起' : '展开'}
+            </span>
+          </button>
+          {argsExpanded && (
+            <pre className="m-0 max-h-48 max-w-full overflow-auto border-t border-stone-200/80 bg-stone-950/95 p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre text-stone-100 dark:border-zinc-800 dark:bg-black/80 dark:text-zinc-200">
+              {approval.argsPreview}
+            </pre>
+          )}
+        </div>
+      )}
+
+      {/* 审批按钮层级与快捷键提示 */}
+      {isPending && onRespond && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-200/75 bg-stone-50/75 px-3.5 py-2.5 dark:border-zinc-800 dark:bg-zinc-950/60">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onRespond(approval.id, 'approve')}
+              className="rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-700 active:scale-[0.99] dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400"
+            >
+              批准执行 (Y)
+            </button>
+            <button
+              type="button"
+              onClick={() => onRespond(approval.id, 'approve_session')}
+              className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-800 transition hover:border-stone-400 hover:bg-stone-50 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-500 dark:hover:bg-zinc-800"
+            >
+              本轮全部允许 (A)
+            </button>
+            <button
+              type="button"
+              onClick={() => onRespond(approval.id, 'deny')}
+              className="rounded-xl border border-transparent bg-rose-50/90 px-3 py-1.5 text-xs font-medium text-rose-600 transition hover:border-rose-200 hover:bg-rose-100/90 dark:bg-rose-500/10 dark:text-rose-400 dark:hover:border-rose-500/30 dark:hover:bg-rose-500/20"
+            >
+              拒绝 (N)
+            </button>
+          </div>
+          {isShortcutTarget && (
+            <span className="text-[10.5px] text-stone-400 dark:text-zinc-500">
+              快捷键：Y 批准 · A 全放 · N 拒绝
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
 
 function PlanChecklistCard({ plan }: { plan: PlanEntry[] }) {
   if (!plan.length) return null
@@ -167,7 +436,7 @@ function StepsAccordion({ steps }: { steps: ActivityStep[] }) {
                 )}
               </div>
               {step.detail && (
-                <pre className="mt-1.5 max-h-36 overflow-auto rounded-lg bg-white p-2 font-mono text-[11px] text-stone-600 ring-1 ring-stone-200/70 dark:bg-zinc-950 dark:text-zinc-400 dark:ring-zinc-800">
+                <pre className="mt-1.5 max-h-36 max-w-full overflow-auto rounded-lg bg-white p-2 font-mono text-[11px] text-stone-600 ring-1 ring-stone-200/70 dark:bg-zinc-950 dark:text-zinc-400 dark:ring-zinc-800">
                   {step.detail}
                 </pre>
               )}
@@ -217,7 +486,11 @@ export function ChatPane({
 
   const [showJumpBottom, setShowJumpBottom] = useState(false)
   const [showJumpTop, setShowJumpTop] = useState(false)
-  const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [copiedState, setCopiedState] = useState<{
+    id: string
+    mode: 'md' | 'plain'
+  } | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
   const [auditMenuMsgId, setAuditMenuMsgId] = useState<string | null>(null)
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState('')
@@ -229,6 +502,70 @@ export function ChatPane({
     () => messages.filter((m) => m.role === 'user').map((m) => m.id),
     [messages],
   )
+
+  // 查找最新一条待确认的工具审批，供全局 Y / A / N 快捷键直接响应
+  const latestPendingApproval = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const approvals = messages[i].approvals
+      if (!approvals || approvals.length === 0) continue
+      for (let j = approvals.length - 1; j >= 0; j--) {
+        if (approvals[j].status === 'pending') return approvals[j]
+      }
+    }
+    return null
+  }, [messages])
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+    }
+  }, [])
+
+  // Codex 风格审批快捷键：非输入框焦点且无弹窗时，Y 批准 / A 本轮全放 / N 拒绝
+  useEffect(() => {
+    if (!latestPendingApproval || !onRespondApproval) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+      const active = document.activeElement as HTMLElement | null
+      if (
+        active &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.tagName === 'SELECT' ||
+          active.isContentEditable ||
+          Boolean(active.closest('[contenteditable="true"]')))
+      ) {
+        return
+      }
+      if (document.querySelector('[role="dialog"]')) return
+
+      const key = e.key.toLowerCase()
+      if (key === 'y') {
+        e.preventDefault()
+        onRespondApproval(latestPendingApproval.id, 'approve')
+      } else if (key === 'a') {
+        e.preventDefault()
+        onRespondApproval(latestPendingApproval.id, 'approve_session')
+      } else if (key === 'n') {
+        e.preventDefault()
+        onRespondApproval(latestPendingApproval.id, 'deny')
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [latestPendingApproval, onRespondApproval])
+
+  // Esc 关闭底部交叉审稿弹出菜单
+  useEffect(() => {
+    if (!auditMenuMsgId) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAuditMenuMsgId(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [auditMenuMsgId])
 
   const updateScrollIndicators = useCallback(() => {
     const el = scrollContainerRef.current
@@ -320,19 +657,25 @@ export function ChatPane({
     }
   }
 
-  const handleCopy = async (id: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text)
-      setCopiedId(id)
-      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500)
-    } catch {
-      // ignore
+  const handleCopy = async (
+    id: string,
+    text: string,
+    mode: 'md' | 'plain' = 'md',
+  ) => {
+    const payload = mode === 'plain' ? stripMarkdownToPlainText(text) : text
+    const ok = await copyTextToClipboard(payload)
+    if (!ok) return
+    setCopiedState({ id, mode })
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
     }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedState((prev) =>
+        prev && prev.id === id && prev.mode === mode ? null : prev,
+      )
+      copyTimerRef.current = null
+    }, 1600)
   }
-
-  const lastCompletedAssistantId = [...messages]
-    .reverse()
-    .find((m) => m.role === 'assistant' && m.status !== 'streaming' && m.content)?.id
 
   return (
     <section className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white dark:bg-[#0D0D10]">
@@ -341,10 +684,10 @@ export function ChatPane({
         onScroll={updateScrollIndicators}
         onWheel={handleWheel}
         data-chat-scroll="true"
-        className="scroll-smooth-pane min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6"
+        className="scroll-smooth-pane min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-5 py-6"
       >
         <div
-          className={`mx-auto w-full transition-all ${
+          className={`mx-auto w-full min-w-0 transition-all ${
             wideMode ? 'max-w-none px-2' : 'max-w-4xl'
           }`}
         >
@@ -555,15 +898,17 @@ export function ChatPane({
                         <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
                           <button
                             type="button"
-                            onClick={() => void handleCopy(msg.id, msg.content)}
+                            onClick={() => void handleCopy(msg.id, msg.content, 'md')}
                             className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800"
                           >
-                            {copiedId === msg.id ? (
+                            {copiedState?.id === msg.id && copiedState.mode === 'md' ? (
                               <Check className="h-3 w-3 text-emerald-500" />
                             ) : (
                               <Copy className="h-3 w-3" />
                             )}
-                            复制
+                            {copiedState?.id === msg.id && copiedState.mode === 'md'
+                              ? '已复制'
+                              : '复制'}
                           </button>
                           <button
                             type="button"
@@ -595,7 +940,14 @@ export function ChatPane({
                 const otherAgents = AGENTS.filter((a) => a.id !== msgAgent.id)
                 const msgTokens =
                   (msg.usage?.inputTokens || 0) + (msg.usage?.outputTokens || 0)
-                const isLatestCompleted = msg.id === lastCompletedAssistantId
+                const isCompletedMsg =
+                  msg.status !== 'streaming' &&
+                  (Boolean(msg.content) || msg.status === 'error')
+                const charCount = countReadableChars(msg.content)
+                const isCopiedMd =
+                  copiedState?.id === msg.id && copiedState.mode === 'md'
+                const isCopiedPlain =
+                  copiedState?.id === msg.id && copiedState.mode === 'plain'
 
                 return (
                   <div
@@ -603,8 +955,9 @@ export function ChatPane({
                     ref={(el) => {
                       msgRefs.current[msg.id] = el
                     }}
-                    className="group flex flex-col gap-1.5"
+                    className="group flex min-w-0 flex-col gap-1.5"
                   >
+                    {/* 极简顶部信息栏：Agent + 实际模型 + 状态 + 耗时 + Token + 流式停止按钮 */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className={`h-2 w-2 rounded-full ${msgAgent.dotClass}`} />
@@ -643,114 +996,19 @@ export function ChatPane({
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1">
-                        {msg.status === 'streaming' && isRunning && (
-                          <button
-                            type="button"
-                            onClick={onStop}
-                            className="inline-flex items-center gap-1 rounded-md border border-stone-200 px-2 py-0.5 text-[11px] text-stone-600 transition hover:bg-stone-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                          >
-                            <Square className="h-2.5 w-2.5 fill-current" />
-                            停止
-                          </button>
-                        )}
-
-                        {msg.status !== 'streaming' && !isRunning && (
-                          <button
-                            type="button"
-                            onClick={() => onRegenerateMessage(msg.id)}
-                            title="重新生成这条回复"
-                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-stone-400 opacity-0 transition group-hover:opacity-100 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800"
-                          >
-                            <RotateCw className="h-3 w-3" />
-                            重试
-                          </button>
-                        )}
-
-                        {msg.content && msg.status !== 'streaming' && (
-                          <div className="relative">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setAuditMenuMsgId((cur) => (cur === msg.id ? null : msg.id))
-                              }
-                              className={`inline-flex items-center gap-1 rounded-md border border-stone-200/80 bg-white px-2 py-0.5 text-[11px] font-medium text-stone-600 transition hover:border-indigo-300 hover:bg-indigo-50/70 hover:text-indigo-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-indigo-500/40 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300 ${
-                                isLatestCompleted ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                              }`}
-                            >
-                              <ShieldAlert className="h-3 w-3 text-indigo-500" />
-                              交叉审稿
-                            </button>
-
-                            {auditMenuMsgId === msg.id && (
-                              <>
-                                <div
-                                  className="fixed inset-0 z-20"
-                                  onClick={() => setAuditMenuMsgId(null)}
-                                />
-                                <div className="absolute right-0 top-7 z-30 w-48 rounded-xl border border-stone-200 bg-white p-1 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-                                  <div className="px-2 py-1 text-[10px] font-medium text-stone-400">
-                                    选择第二位只读审稿 AI
-                                  </div>
-                                  {otherAgents.map((reviewer) => (
-                                    <button
-                                      key={reviewer.id}
-                                      type="button"
-                                      onClick={() => {
-                                        setAuditMenuMsgId(null)
-                                        onPeerAuditMessage(msg.id, reviewer.id)
-                                      }}
-                                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-stone-700 hover:bg-stone-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                                    >
-                                      <span
-                                        className={`h-2 w-2 rounded-full ${reviewer.dotClass}`}
-                                      />
-                                      让 {reviewer.shortLabel} 严格挑刺
-                                    </button>
-                                  ))}
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        )}
-
-                        {msg.content && msg.status !== 'streaming' && (
-                          <button
-                            type="button"
-                            onClick={() => onSaveMessageToDraft(msg.id)}
-                            title="保存到本地草稿（Markdown + 附图）"
-                            className={`inline-flex items-center gap-1 rounded-md border border-emerald-200/80 bg-emerald-50/70 px-2 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:border-emerald-300 hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25 ${
-                              isLatestCompleted ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                            }`}
-                          >
-                            <Save className="h-3 w-3" />
-                            保存到本地草稿
-                          </button>
-                        )}
-
-                        {msg.content && (
-                          <button
-                            type="button"
-                            onClick={() => void handleCopy(msg.id, msg.content)}
-                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-stone-400 opacity-0 transition group-hover:opacity-100 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-                          >
-                            {copiedId === msg.id ? (
-                              <>
-                                <Check className="h-3 w-3 text-emerald-500" />
-                                已复制
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3 w-3" />
-                                复制
-                              </>
-                            )}
-                          </button>
-                        )}
-                      </div>
+                      {msg.status === 'streaming' && isRunning && (
+                        <button
+                          type="button"
+                          onClick={onStop}
+                          className="inline-flex items-center gap-1 rounded-md border border-stone-200 px-2 py-0.5 text-[11px] text-stone-600 transition hover:bg-stone-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                        >
+                          <Square className="h-2.5 w-2.5 fill-current" />
+                          停止
+                        </button>
+                      )}
                     </div>
 
-                    <div className="min-w-0 pl-4">
+                    <div className="min-w-0 max-w-full pl-4">
                       {msg.plan && msg.plan.length > 0 && (
                         <PlanChecklistCard plan={msg.plan} />
                       )}
@@ -759,100 +1017,22 @@ export function ChatPane({
                         <StepsAccordion steps={msg.steps} />
                       )}
 
-                      {/* 交互式工具审批卡片（受控可写模式下写文件/跑命令前由用户确认 允许 / 本轮全部允许 / 拒绝） */}
+                      {/* Codex 桌面级交互式工具审批卡片（受控可写模式下支持 Y / A / N 快捷键） */}
                       {msg.approvals && msg.approvals.length > 0 && (
-                        <div className="mb-3 space-y-2">
-                          {msg.approvals.map((appr) => {
-                            const isPending = appr.status === 'pending'
-                            return (
-                              <div
-                                key={appr.id}
-                                className={`rounded-xl border p-3 text-xs ${
-                                  isPending
-                                    ? 'border-amber-300 bg-amber-50/75 dark:border-amber-500/40 dark:bg-amber-950/25'
-                                    : appr.status === 'deny'
-                                      ? 'border-rose-200 bg-rose-50/50 dark:border-rose-500/30 dark:bg-rose-950/20'
-                                      : 'border-emerald-200 bg-emerald-50/50 dark:border-emerald-500/30 dark:bg-emerald-950/20'
-                                }`}
-                              >
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex items-center gap-1.5 font-semibold text-stone-900 dark:text-zinc-100">
-                                    <ShieldAlert
-                                      className={`h-4 w-4 ${
-                                        isPending
-                                          ? 'text-amber-600'
-                                          : appr.status === 'deny'
-                                            ? 'text-rose-500'
-                                            : 'text-emerald-600'
-                                      }`}
-                                    />
-                                    <span>请求工具授权：{appr.toolName}</span>
-                                    <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-normal text-stone-500 dark:bg-zinc-900 dark:text-zinc-400">
-                                      {appr.risk === 'exec' ? '终端命令' : '文件写入'}
-                                    </span>
-                                  </div>
-                                  {!isPending && (
-                                    <span
-                                      className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                                        appr.status === 'deny'
-                                          ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
-                                          : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
-                                      }`}
-                                    >
-                                      {appr.status === 'deny'
-                                        ? '✕ 已拒绝'
-                                        : appr.status === 'approve_session'
-                                          ? '✓ 已允许（本轮自动放行）'
-                                          : '✓ 已允许'}
-                                    </span>
-                                  )}
-                                </div>
-
-                                <div className="mt-1.5 text-stone-700 dark:text-zinc-200">
-                                  {appr.summary}
-                                </div>
-
-                                {appr.argsPreview && (
-                                  <pre className="mt-2 max-h-36 overflow-auto rounded-lg bg-white/90 p-2 font-mono text-[11px] text-stone-700 ring-1 ring-stone-200/80 dark:bg-zinc-950 dark:text-zinc-300 dark:ring-zinc-800">
-                                    {appr.argsPreview}
-                                  </pre>
-                                )}
-
-                                {isPending && onRespondApproval && (
-                                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => onRespondApproval(appr.id, 'approve')}
-                                      className="rounded-lg bg-emerald-600 px-3 py-1 font-medium text-white transition hover:bg-emerald-700"
-                                    >
-                                      允许本次
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        onRespondApproval(appr.id, 'approve_session')
-                                      }
-                                      className="rounded-lg border border-emerald-300 bg-white px-3 py-1 font-medium text-emerald-700 transition hover:bg-emerald-50 dark:border-emerald-500/40 dark:bg-zinc-900 dark:text-emerald-300"
-                                    >
-                                      本轮全部允许
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => onRespondApproval(appr.id, 'deny')}
-                                      className="rounded-lg border border-rose-200 bg-white px-3 py-1 font-medium text-rose-600 transition hover:bg-rose-50 dark:border-rose-500/30 dark:bg-zinc-900 dark:text-rose-300"
-                                    >
-                                      拒绝
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            )
-                          })}
+                        <div className="mb-3 space-y-2.5">
+                          {msg.approvals.map((appr) => (
+                            <ToolApprovalCard
+                              key={appr.id}
+                              approval={appr}
+                              isShortcutTarget={latestPendingApproval?.id === appr.id}
+                              onRespond={onRespondApproval}
+                            />
+                          ))}
                         </div>
                       )}
 
                       {msg.content ? (
-                        <div className="min-w-0">
+                        <div className="min-w-0 max-w-full">
                           <MarkdownRenderer
                             content={msg.content}
                             darkMode={darkMode}
@@ -963,6 +1143,154 @@ export function ChatPane({
                         </div>
                       )}
 
+                      {/* 常驻底部快捷操作栏（永不隐藏，一键复制 Markdown/纯文本、存草稿、交叉审稿、重试、分叉与字数统计） */}
+                      {isCompletedMsg && (
+                        <div className="mt-3 flex flex-wrap items-center gap-1 border-t border-stone-200/75 pt-2 text-[11.5px] text-stone-500 dark:border-zinc-800/80 dark:text-zinc-400">
+                          {msg.content && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopy(msg.id, msg.content, 'md')}
+                                title="复制完整 Markdown 原文"
+                                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition ${
+                                  isCopiedMd
+                                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                                    : 'hover:bg-stone-100 hover:text-stone-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
+                                }`}
+                              >
+                                {isCopiedMd ? (
+                                  <>
+                                    <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                                    已复制
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3.5 w-3.5" />
+                                    复制
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => void handleCopy(msg.id, msg.content, 'plain')}
+                                title="去除 Markdown 标记，复制干净纯文本（适合直接粘贴到 Word / PPT / 微信）"
+                                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition ${
+                                  isCopiedPlain
+                                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                                    : 'hover:bg-stone-100 hover:text-stone-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
+                                }`}
+                              >
+                                {isCopiedPlain ? (
+                                  <>
+                                    <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                                    已复制纯文本
+                                  </>
+                                ) : (
+                                  <>
+                                    <FileText className="h-3.5 w-3.5" />
+                                    复制纯文本
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => onSaveMessageToDraft(msg.id)}
+                                title="保存为草稿（Google Drive 云端 / 本地镜像）"
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-emerald-500/15 dark:hover:text-emerald-300"
+                              >
+                                <Save className="h-3.5 w-3.5" />
+                                存草稿
+                              </button>
+
+                              <div className="relative">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAuditMenuMsgId((cur) =>
+                                      cur === msg.id ? null : msg.id,
+                                    )
+                                  }
+                                  title="邀请第二位只读 AI 对本条回复交叉挑刺审稿"
+                                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition ${
+                                    auditMenuMsgId === msg.id
+                                      ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
+                                      : 'hover:bg-indigo-50 hover:text-indigo-700 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300'
+                                  }`}
+                                >
+                                  <ShieldAlert className="h-3.5 w-3.5 text-indigo-500" />
+                                  交叉审稿
+                                </button>
+
+                                {auditMenuMsgId === msg.id && (
+                                  <>
+                                    <div
+                                      className="fixed inset-0 z-20"
+                                      onClick={() => setAuditMenuMsgId(null)}
+                                    />
+                                    <div className="absolute bottom-full left-0 z-30 mb-1.5 w-52 rounded-xl border border-stone-200 bg-white p-1 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+                                      <div className="px-2.5 py-1 text-[10.5px] font-medium text-stone-400 dark:text-zinc-500">
+                                        选择第二位只读审稿 AI
+                                      </div>
+                                      {otherAgents.map((reviewer) => (
+                                        <button
+                                          key={reviewer.id}
+                                          type="button"
+                                          onClick={() => {
+                                            setAuditMenuMsgId(null)
+                                            onPeerAuditMessage(msg.id, reviewer.id)
+                                          }}
+                                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-stone-700 transition hover:bg-stone-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                                        >
+                                          <span
+                                            className={`h-2 w-2 rounded-full ${reviewer.dotClass}`}
+                                          />
+                                          让 {reviewer.shortLabel} 严格挑刺
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+
+                              <span className="mx-0.5 h-3.5 w-px bg-stone-200/90 dark:bg-zinc-800" />
+                            </>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={isRunning}
+                            onClick={() => onRegenerateMessage(msg.id)}
+                            title="重新生成这条回复"
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition hover:bg-stone-100 hover:text-stone-900 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                          >
+                            <RotateCw className="h-3.5 w-3.5" />
+                            重试
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isRunning}
+                            onClick={() => onForkFromMessage(msg.id)}
+                            title="从此回复节点分叉出一条新对话"
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition hover:bg-stone-100 hover:text-stone-900 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                          >
+                            <GitFork className="h-3.5 w-3.5" />
+                            从此分叉
+                          </button>
+
+                          {charCount > 0 && (
+                            <span
+                              title={`全文共 ${charCount.toLocaleString('en-US')} 个有效字符`}
+                              className="ml-auto font-mono text-[11px] tabular-nums text-stone-400 dark:text-zinc-500"
+                            >
+                              {charCount.toLocaleString('en-US')} 字
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                       {msg.audits && msg.audits.length > 0 && (
                         <div className="mt-3 space-y-2.5">
                           {msg.audits.map((audit) => {
@@ -970,7 +1298,7 @@ export function ChatPane({
                             return (
                               <div
                                 key={audit.id}
-                                className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3.5 dark:border-indigo-500/30 dark:bg-indigo-950/20"
+                                className="min-w-0 max-w-full rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3.5 dark:border-indigo-500/30 dark:bg-indigo-950/20"
                               >
                                 <div className="mb-2 flex items-center justify-between">
                                   <div className="flex items-center gap-2 text-xs font-semibold text-indigo-900 dark:text-indigo-200">

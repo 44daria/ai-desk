@@ -88,7 +88,7 @@ function MermaidDiagram({
   const displaySvg = svg || lastValidSvgRef.current
 
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-stone-200/90 bg-stone-50/70 dark:border-zinc-800 dark:bg-zinc-900/70">
+    <div className="my-3 min-w-0 max-w-full overflow-hidden rounded-xl border border-stone-200/90 bg-stone-50/70 dark:border-zinc-800 dark:bg-zinc-900/70">
       <div className="flex items-center justify-between border-b border-stone-200/70 px-3 py-1.5 text-[11px] text-stone-500 dark:border-zinc-800 dark:text-zinc-400">
         <span className="inline-flex items-center gap-1.5 font-medium">
           {isStreaming ? (
@@ -118,12 +118,12 @@ function MermaidDiagram({
         )}
       </div>
       {error && !displaySvg ? (
-        <pre className="overflow-x-auto p-3 font-mono text-xs text-stone-600 dark:text-zinc-400">
+        <pre className="m-0 max-w-full overflow-x-auto p-3 font-mono text-xs text-stone-600 dark:text-zinc-400">
           {code}
         </pre>
       ) : displaySvg ? (
         <div
-          className="flex justify-center overflow-x-auto bg-white p-4 dark:bg-zinc-950"
+          className="flex max-w-full justify-center overflow-x-auto bg-white p-4 dark:bg-zinc-950"
           dangerouslySetInnerHTML={{ __html: displaySvg }}
         />
       ) : (
@@ -164,7 +164,7 @@ function CodeBlockCard({
   }
 
   return (
-    <div className="my-2.5 overflow-hidden rounded-xl border border-stone-200/90 bg-stone-50/80 dark:border-zinc-800 dark:bg-zinc-900/80">
+    <div className="my-2.5 min-w-0 max-w-full overflow-hidden rounded-xl border border-stone-200/90 bg-stone-50/80 dark:border-zinc-800 dark:bg-zinc-900/80">
       <div className="flex items-center justify-between border-b border-stone-200/70 px-3 py-1.5 text-[11px] text-stone-500 dark:border-zinc-800 dark:text-zinc-400">
         <span className="font-mono uppercase tracking-wide">
           {language || 'code'}
@@ -214,7 +214,7 @@ function CodeBlockCard({
           </button>
         </div>
       </div>
-      <pre className="m-0 overflow-x-auto p-3.5 font-mono text-[12.5px] leading-relaxed">
+      <pre className="m-0 max-w-full overflow-x-auto p-3.5 font-mono text-[12.5px] leading-relaxed">
         {children}
       </pre>
     </div>
@@ -276,6 +276,29 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
           </a>
         )
       },
+      table({ children, ...props }) {
+        return (
+          <div className="my-3 max-w-full overflow-x-auto rounded-lg border border-stone-200/80 dark:border-zinc-800">
+            <table className="!my-0 min-w-full border-collapse" {...props}>
+              {children}
+            </table>
+          </div>
+        )
+      },
+      th({ children, ...props }) {
+        return (
+          <th className="whitespace-nowrap px-3 py-2 text-left font-semibold" {...props}>
+            {children}
+          </th>
+        )
+      },
+      td({ children, ...props }) {
+        return (
+          <td className="min-w-[6rem] px-3 py-2 align-top" {...props}>
+            {children}
+          </td>
+        )
+      },
       pre({ children }) {
         return <>{children}</>
       },
@@ -287,7 +310,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         if (!isBlock) {
           return (
             <code
-              className="rounded-md bg-stone-100 px-1.5 py-0.5 font-mono text-[12.5px] text-stone-800 dark:bg-zinc-800 dark:text-zinc-200"
+              className="break-words rounded-md bg-stone-100 px-1.5 py-0.5 font-mono text-[12.5px] text-stone-800 dark:bg-zinc-800 dark:text-zinc-200"
               {...props}
             >
               {children}
@@ -324,7 +347,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   )
 
   return (
-    <div className="ai-prose text-stone-800 dark:text-zinc-200">
+    <div className="ai-prose min-w-0 max-w-full overflow-x-hidden break-words text-stone-800 dark:text-zinc-200">
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
         rehypePlugins={rehypePlugins}
