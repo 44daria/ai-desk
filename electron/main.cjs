@@ -1,6 +1,7 @@
 const {
   app,
   BrowserWindow,
+  Menu,
   Notification,
   desktopCapturer,
   dialog,
@@ -13,6 +14,8 @@ const {
 const fs = require('fs')
 const path = require('path')
 const { pathToFileURL } = require('url')
+const { hydrateMacLoginEnv } = require('./macEnv.cjs')
+hydrateMacLoginEnv()
 const store = require('./store.cjs')
 const cliRunner = require('./cliRunner.cjs')
 const quotaEngine = require('./quotaEngine.cjs')
@@ -61,15 +64,20 @@ protocol.registerSchemesAsPrivileged([
 ])
 
 function createWindow() {
+  const iconFile =
+    process.platform === 'win32'
+      ? path.join(__dirname, '..', 'build', 'icon.ico')
+      : path.join(__dirname, '..', 'build', 'icon.png')
+
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 880,
     minWidth: 960,
     minHeight: 620,
     title: 'AI Desk — 多模态本地 AI 统一指挥台',
-    icon: path.join(__dirname, '..', 'build', 'icon.ico'),
+    icon: iconFile,
     backgroundColor: '#FFFFFF',
-    autoHideMenuBar: true,
+    autoHideMenuBar: process.platform !== 'darwin',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -526,11 +534,33 @@ app.whenReady().then(async () => {
     }
   })
 
+  // macOS 必须注册标准应用菜单，否则输入框内 Cmd+C / Cmd+V / Cmd+A / Cmd+Z 快捷键无法生效
+  if (process.platform === 'darwin') {
+    const template = [
+      { role: 'appMenu' },
+      { role: 'editMenu' },
+      { role: 'viewMenu' },
+      { role: 'windowMenu' },
+    ]
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+  }
+
   createWindow()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow()
+      // macOS 必须注册标准应用菜单，否则输入框内 Cmd+C / Cmd+V / Cmd+A / Cmd+Z 快捷键无法生效
+  if (process.platform === 'darwin') {
+    const template = [
+      { role: 'appMenu' },
+      { role: 'editMenu' },
+      { role: 'viewMenu' },
+      { role: 'windowMenu' },
+    ]
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+  }
+
+  createWindow()
     }
   })
 })

@@ -3,6 +3,8 @@ const fs = require('fs')
 const path = require('path')
 const os = require('os')
 const { spawn } = require('child_process')
+const { hydrateMacLoginEnv } = require('./macEnv.cjs')
+hydrateMacLoginEnv()
 const store = require('./store.cjs')
 const cliRunner = require('./cliRunner.cjs')
 const geminiApi = require('./geminiApi.cjs')
@@ -104,9 +106,22 @@ function readJsonBody(req) {
 }
 
 function getDefaultDataRoot() {
-  const appData =
-    process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
-  return path.join(appData, 'ai-desk', 'ai-desk-data')
+  if (process.platform === 'darwin') {
+    return path.join(
+      os.homedir(),
+      'Library',
+      'Application Support',
+      'ai-desk',
+      'ai-desk-data',
+    )
+  }
+  if (process.platform === 'win32') {
+    const appData =
+      process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
+    return path.join(appData, 'ai-desk', 'ai-desk-data')
+  }
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config')
+  return path.join(xdg, 'ai-desk', 'ai-desk-data')
 }
 
 function getDistDir() {
@@ -128,7 +143,14 @@ function revealInOsExplorer(targetPath) {
     }
     return true
   }
-  return false
+  if (process.platform === 'darwin') {
+    const args = stat.isDirectory() ? [resolved] : ['-R', resolved]
+    spawn('open', args, { detached: true, stdio: 'ignore' }).unref()
+    return true
+  }
+  const openDir = stat.isDirectory() ? resolved : path.dirname(resolved)
+  spawn('xdg-open', [openDir], { detached: true, stdio: 'ignore' }).unref()
+  return true
 }
 
 function rewriteAttachmentAssetUrl(att) {

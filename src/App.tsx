@@ -2369,7 +2369,10 @@ export default function App() {
             onAttachWorkspaceFile={async (rel) => {
               if (!window.aiDesk || !currentWorkspace) return
               try {
-                const full = `${currentWorkspace.replace(/[\\/]+$/, '')}\\${rel.replace(/\//g, '\\')}`
+                const sep = currentWorkspace.includes('\\') ? '\\' : '/'
+                const normRel =
+                  sep === '\\' ? rel.replace(/\//g, '\\') : rel.replace(/\\/g, '/')
+                const full = `${currentWorkspace.replace(/[\\/]+$/, '')}${sep}${normRel}`
                 const att = await window.aiDesk.attachLocalFile(full)
                 setAttachments((prev) =>
                   prev.some((p) => p.path === att.path) ? prev : [...prev, att],

@@ -1,6 +1,6 @@
 # AI Desk — 多模态本地 AI 统一桌面指挥台
 
-> **100% 本地运行 · 零遥测 · Windows 原生桌面端 + 轻量本地 HTTP/SSE 后端**  
+> **100% 本地运行 · 零遥测 · macOS / Windows 跨平台桌面端 + 轻量本地 HTTP/SSE 后端**  
 > 统一调度你本机已登录的订阅 CLI（**Antigravity `agy` / OpenAI `codex` / Claude Code `claude` / 自定义 ACP 智能体**）与直连环境变量 **`GEMINI_API_KEY`** 的 Google Gemini 多模态图文流式接口。
 
 ---
@@ -31,14 +31,24 @@
 
 ## 安装与使用
 
-### 方式一：直接下载 Windows 安装包（推荐）
-前往 [GitHub Releases](https://github.com/44daria/ai-desk/releases) 下载最新版 `AI Desk Setup x.x.x.exe`，双击安装即可自动生成桌面与开始菜单快捷方式。
+### 方式一：直接下载安装包（推荐，支持 macOS & Windows）
+前往 [GitHub Releases](https://github.com/44daria/ai-desk/releases) 下载对应系统安装包：
+- **macOS (Apple Silicon M1–M4)**：`AI Desk-x.x.x-arm64.dmg`（双击拖入「应用程序」）
+- **macOS (Intel)**：`AI Desk-x.x.x-x64.dmg`
+- **Windows (x64)**：`AI Desk Setup x.x.x.exe`
 
-### 方式二：源码运行与构建
+> **macOS 首次启动提示**：
+> 1. 因开源版本未附带 Apple 付费开发者公证签名，如首次打开提示“无法验证开发者”或“已损坏”，在终端运行一次即可放行：
+>    ```bash
+>    xattr -cr "/Applications/AI Desk.app"
+>    ```
+> 2. 从「应用程序」双击启动时，AI Desk 会自动同步 `~/.zshrc` 中的 `PATH`（Homebrew / npm / 本地 CLI）以及 `GEMINI_API_KEY`、`AI_DESK_DRAFTS_DIR` 环境变量。
 
-需要 **Node.js 22+**（Windows 推荐 PowerShell）：
+### 方式二：源码运行与本地打包
 
-```powershell
+需要 **Node.js 22+**：
+
+```bash
 # 1. 安装依赖
 npm install
 
@@ -49,8 +59,9 @@ npm run dev
 npm run build
 npm run server
 
-# 4. 打包 Windows 安装包与绿色版（输出至 release/）
-npm run pack:win
+# 4. 本地打包安装包（输出至 release/）
+npm run pack:mac   # macOS (.dmg + .zip)
+npm run pack:win   # Windows (.exe)
 ```
 
 ---

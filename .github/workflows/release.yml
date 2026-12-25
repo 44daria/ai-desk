@@ -1,0 +1,121 @@
+name: Build & Release (macOS + Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.1)'
+        required: true
+        default: 'v0.1.1'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve tag & ensure GitHub Release exists
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            python3 - "$TAG" <<'PY' > /tmp/release-notes.md
+          import sys
+          tag = sys.argv[1]
+          print(f"""## AI Desk {tag} (macOS + Windows)
+
+          跨平台多模态本地 AI 统一桌面指挥台（支持 **macOS Apple Silicon / Intel** 与 **Windows x64**）。
+
+          ### 下载说明
+          - **macOS (Apple Silicon M1/M2/M3/M4)**：下载 `*-arm64.dmg`，双击拖入「应用程序」。
+          - **macOS (Intel)**：下载 `*-x64.dmg`，双击拖入「应用程序」。
+          - **Windows (x64)**：下载 `AI.Desk.Setup.*.exe`，双击安装。
+
+          > **macOS 首次打开提示**：因未购置 Apple 商业代码签名证书，如首次打开提示“无法验证开发者”或“已损坏”，在终端运行一次即可放行：
+          > ```bash
+          > xattr -cr "/Applications/AI Desk.app"
+          > ```
+          > 从「应用程序」双击启动时，AI Desk 会自动同步 `~/.zshrc` 中的 `PATH`（Homebrew / npm / 本地 CLI）与 `GEMINI_API_KEY`、`AI_DESK_DRAFTS_DIR` 环境变量。
+          """.replace("\n          ", "\n").strip())
+          PY
+            gh release create "$TAG" --title "AI Desk $TAG (macOS + Windows)" --notes-file /tmp/release-notes.md
+          fi
+
+  build-mac:
+    needs: prepare-release
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Package macOS DMG (Apple Silicon arm64 + Intel x64)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --mac dmg --arm64 --x64 --publish never
+
+      - name: Upload macOS DMG assets to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          ls -lh release/*.dmg
+          gh release upload "$TAG" release/*.dmg --clobber
+
+  build-win:
+    needs: prepare-release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Package Windows NSIS Installer (x64)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win nsis --x64 --publish never
+
+      - name: Upload Windows Installer to Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          $files = Get-ChildItem release\*.exe | Where-Object { $_.Name -notlike '*__uninstaller*' }
+          foreach ($f in $files) {
+            gh release upload "$env:TAG" $f.FullName --clobber
+          }

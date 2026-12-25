@@ -181,10 +181,11 @@ export function GovernanceModal({
 
   const rules: GovernanceRuleFile[] = useMemo(() => {
     if (info?.rules && info.rules.length > 0) return info.rules
+    const sep = workspace.includes('\\') ? '\\' : '/'
     return DEFAULT_RULE_NAMES.map((name) => ({
       name,
       scope: '',
-      path: workspace ? `${workspace}\\${name}` : name,
+      path: workspace ? `${workspace.replace(/[\\/]+$/, '')}${sep}${name}` : name,
       exists: false,
       content: '',
     }))
