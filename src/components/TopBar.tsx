@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import {
   FolderOpen,
+  Cloud,
   Moon,
   Sun,
   ShieldCheck,
@@ -15,19 +16,17 @@ import {
   Pin,
   ArrowRightLeft,
   History,
-  BookOpen,
   ChevronDown,
   MoreHorizontal,
   Save,
   Maximize2,
   Minimize2,
-  Clock,
 } from 'lucide-react'
 import type { AgentHealthInfo, AgentId, ExecutionMode } from '../types'
 import { AGENTS, getAgentMeta } from '../types'
 
 interface TopBarProps {
-  activeView: 'chat' | 'arena' | 'automations'
+  activeView: 'chat' | 'arena'
   sidebarOpen: boolean
   canGoBack: boolean
   canGoForward: boolean
@@ -55,7 +54,6 @@ interface TopBarProps {
   onToggleStudio: () => void
   onSaveDraft: () => void
   onQuickCheckpoint: () => void
-  onOpenPrompts: () => void
   onTogglePinWindow: () => void
   onToggleDarkMode: () => void
 }
@@ -65,20 +63,20 @@ const MODE_CONFIG: Record<
   { label: string; tip: string; style: string }
 > = {
   safe: {
-    label: '只读规划',
-    tip: '安全只读模式：AI 只分析回答，不会改文件。点击切换为「受控可写」',
+    label: '安全询问',
+    tip: '默认常规对话与分析模式：涉及执行命令或修改文件时会弹窗请您审批（绝不擅自开启 /plan）。点击切换为「受控可写」',
     style:
       'border-stone-200/90 bg-stone-50/80 text-stone-700 hover:bg-stone-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800',
   },
   edit: {
     label: '受控可写',
-    tip: '允许 AI 修改工作区文件（每轮运行前会自动创建时光机回滚快照）。点击切换为「自动执行」',
+    tip: '允许 AI 修改工作区文件（每轮运行前会自动创建时光机回滚快照；执行外部命令仍弹窗审批）。点击切换为「自动执行」',
     style:
       'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300',
   },
   auto: {
     label: '自动执行',
-    tip: '工作区自动模式（仍会在每轮前自动创建时光机回滚快照）。点击切回「只读规划」',
+    tip: '工作区自动模式（仍会在每轮前自动创建时光机回滚快照）。点击切回「安全询问」',
     style:
       'border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-300',
   },
@@ -116,7 +114,6 @@ export function TopBar({
   onToggleStudio,
   onSaveDraft,
   onQuickCheckpoint,
-  onOpenPrompts,
   onTogglePinWindow,
   onToggleDarkMode,
 }: TopBarProps) {
@@ -124,8 +121,15 @@ export function TopBar({
   const [moreOpen, setMoreOpen] = useState(false)
   const activeMeta = getAgentMeta(activeAgent)
   const modeInfo = MODE_CONFIG[execMode]
-  const folderName =
-    workspace.split(/[\\/]/).filter(Boolean).pop() || workspace || '未选择目录'
+  const isCloudWorkspace = /^gdrive:\/\//i.test(workspace || '')
+  const cloudSubPath = isCloudWorkspace
+    ? workspace.replace(/^gdrive:\/\//i, '').replace(/^\/+|\/+$/g, '')
+    : ''
+  const folderName = isCloudWorkspace
+    ? cloudSubPath
+      ? `云端 · ${cloudSubPath.split('/').pop()}`
+      : '云端 · Google Drive'
+    : workspace.split(/[\\/]/).filter(Boolean).pop() || workspace || '未选择目录'
 
   return (
     <header
@@ -186,13 +190,6 @@ export function TopBar({
             <span className="inline-flex h-2 w-2 shrink-0 rounded-full bg-indigo-500" />
             <span className="truncate text-sm font-semibold text-stone-900 dark:text-zinc-100">
               多 AI 竞技场（Arena）
-            </span>
-          </div>
-        ) : activeView === 'automations' ? (
-          <div className="flex min-w-0 items-center gap-2">
-            <Clock className="h-4 w-4 shrink-0 text-indigo-500" />
-            <span className="truncate text-sm font-semibold text-stone-900 dark:text-zinc-100">
-              自动化工作流与定时任务
             </span>
           </div>
         ) : (
@@ -282,11 +279,23 @@ export function TopBar({
         <button
           type="button"
           onClick={onPickWorkspace}
-          title={`当前工作目录：${workspace}\n点击切换目录`}
-          className="flex items-center gap-1.5 rounded-lg border border-stone-200/90 bg-stone-50/80 px-2 py-1.5 text-xs font-medium text-stone-700 transition hover:bg-stone-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+          title={
+            isCloudWorkspace
+              ? `当前云端工作区：${workspace}\n点击浏览 Google Drive 或切换本地目录`
+              : `当前本地工作目录：${workspace}\n点击切换至 Google Drive 云端或更换本地目录`
+          }
+          className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium transition ${
+            isCloudWorkspace
+              ? 'border-sky-300/90 bg-sky-50/90 text-sky-700 hover:bg-sky-100 dark:border-sky-500/40 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25'
+              : 'border-stone-200/90 bg-stone-50/80 text-stone-700 hover:bg-stone-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800'
+          }`}
         >
-          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-stone-500 dark:text-zinc-400" />
-          <span className="hidden max-w-24 truncate @[540px]:inline">{folderName}</span>
+          {isCloudWorkspace ? (
+            <Cloud className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+          ) : (
+            <FolderOpen className="h-3.5 w-3.5 shrink-0 text-stone-500 dark:text-zinc-400" />
+          )}
+          <span className="hidden max-w-32 truncate @[540px]:inline">{folderName}</span>
         </button>
 
         {activeView === 'chat' && (
@@ -369,7 +378,7 @@ export function TopBar({
           <button
             type="button"
             onClick={() => setMoreOpen((v) => !v)}
-            title="更多工具（模板库、快速快照、窗口置顶）"
+            title="更多工具（快速快照、窗口置顶）"
             className={`rounded-lg p-1.5 transition ${
               alwaysOnTop
                 ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300'
@@ -386,17 +395,6 @@ export function TopBar({
                 onClick={() => setMoreOpen(false)}
               />
               <div className="absolute right-0 top-9 z-40 w-48 rounded-xl border border-stone-200 bg-white p-1 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoreOpen(false)
-                    onOpenPrompts()
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-stone-700 hover:bg-stone-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                >
-                  <BookOpen className="h-3.5 w-3.5 text-stone-500" />
-                  Prompt 模板库
-                </button>
                 <button
                   type="button"
                   onClick={() => {

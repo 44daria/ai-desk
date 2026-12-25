@@ -128,6 +128,60 @@ function getTmpDir() {
   return dir
 }
 
+function getCloudCacheDir() {
+  const dir = path.join(dataRootDir, 'cloud-cache')
+  ensureDir(dir)
+  return dir
+}
+
+const DEFAULT_CLOUD_CONFIG = {
+  defaultMode: 'cloud', // 默认云端优先（可随时切换本地）
+  remoteName: 'gdrive',
+  defaultCloudRoot: '', // 空表示整个云端硬盘根目录，也可设为如 '科研写作工作区'
+  defaultDraftsCloudDir: 'AI-Desk-Drafts',
+  mirrorDraftsToLocal: true,
+}
+
+function loadCloudConfig() {
+  const file = path.join(getDataRoot(), 'cloud-config.json')
+  try {
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (parsed && typeof parsed === 'object') {
+        return { ...DEFAULT_CLOUD_CONFIG, ...parsed }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { ...DEFAULT_CLOUD_CONFIG }
+}
+
+function saveCloudConfig(patch) {
+  const current = loadCloudConfig()
+  const next = {
+    ...current,
+    ...(patch && typeof patch === 'object' ? patch : {}),
+  }
+  if (next.defaultMode !== 'cloud' && next.defaultMode !== 'local') {
+    next.defaultMode = 'cloud'
+  }
+  next.remoteName = String(next.remoteName || 'gdrive')
+    .replace(/[^a-zA-Z0-9._-]/g, '')
+    .trim() || 'gdrive'
+  next.defaultCloudRoot = String(next.defaultCloudRoot || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+  next.defaultDraftsCloudDir = String(next.defaultDraftsCloudDir || 'AI-Desk-Drafts')
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+  next.mirrorDraftsToLocal = next.mirrorDraftsToLocal !== false
+
+  const file = path.join(getDataRoot(), 'cloud-config.json')
+  writeJsonAtomic(file, next)
+  return next
+}
+
 /**
  * Windows 安全原子写入 JSON：带唯一后缀 + EPERM/EBUSY 退避重试，防止杀软/并发句柄占用报错
  */
@@ -239,7 +293,24 @@ function loadThreads() {
 }
 
 function saveThreads(threads) {
-  writeJsonAtomic(getThreadsPath(), sanitizeThreadsForDisk(threads))
+  const threadsFile = getThreadsPath()
+  const sanitized = sanitizeThreadsForDisk(threads)
+  // 防误清空保护 + 自动滚动备份，避免多端并发或异常重启把已有会话覆盖成空数组
+  try {
+    if (fs.existsSync(threadsFile)) {
+      const existing = readJsonSafe(threadsFile, [])
+      if (Array.isArray(existing) && existing.length > 0) {
+        if (sanitized.length === 0) {
+          writeJsonAtomic(path.join(getDataRoot(), 'threads.backup.json'), existing)
+        } else if (existing.length > sanitized.length) {
+          writeJsonAtomic(path.join(getDataRoot(), 'threads.backup.json'), existing)
+        }
+      }
+    }
+  } catch {
+    // ignore backup failure
+  }
+  writeJsonAtomic(threadsFile, sanitized)
   return true
 }
 
@@ -370,7 +441,10 @@ module.exports = {
   getAttachmentsDir,
   getCheckpointsDir,
   getTmpDir,
+  getCloudCacheDir,
   writeJsonAtomic,
+  loadCloudConfig,
+  saveCloudConfig,
   loadThreads,
   saveThreads,
   loadPrompts,

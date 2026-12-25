@@ -6,6 +6,7 @@ const path = require('path')
 const cliRunner = require('./cliRunner.cjs')
 const store = require('./store.cjs')
 const geminiApi = require('./geminiApi.cjs')
+const systemProxy = require('./systemProxy.cjs')
 
 /**
  * 格式化时间间隔为简明中文倒计时
@@ -31,23 +32,28 @@ async function fetchAgyQuota() {
     }
   }
 
-  const runUsage = () =>
+  const runUsage = (refreshProxy = false) =>
     new Promise((resolve) => {
       execFile(
         health.path,
         ['usage', '--json'],
-        { timeout: 18000, windowsHide: true, encoding: 'utf8' },
+        {
+          timeout: 18000,
+          windowsHide: true,
+          encoding: 'utf8',
+          env: systemProxy.buildCliEnv({}, { refresh: refreshProxy }),
+        },
         (err, stdout, stderr) => {
           resolve({ err, stdout: stdout || '', stderr: stderr || '' })
         },
       )
     })
 
-  // 偶发短暂 EOF 时自动轻重试 1 次
-  let res = await runUsage()
+  // 偶发短暂 EOF 时自动刷新系统代理并轻重试 1 次
+  let res = await runUsage(false)
   if (!res.stdout.trim() && res.stderr.includes('EOF')) {
     await new Promise((r) => setTimeout(r, 400))
-    res = await runUsage()
+    res = await runUsage(true)
   }
 
   const rawOut = res.stdout.trim()

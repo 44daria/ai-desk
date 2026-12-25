@@ -161,6 +161,16 @@ async function garbageCollectBlobs(cwd, activeCheckpoints) {
  * 为任意本地目录（无论是否 Git 仓库）创建轻量内容寻址快照
  */
 async function createCheckpoint(cwd, label, agentId = 'manual') {
+  if (/^gdrive:\/\//i.test(String(cwd || '').trim())) {
+    return {
+      id: `cp-cloud-${Date.now()}`,
+      label: `${label || '云端会话'}（由 Google Drive 原生版本历史保护）`,
+      agentId,
+      createdAt: Date.now(),
+      fileCount: 0,
+      truncated: false,
+    }
+  }
   if (!cwd || !fs.existsSync(cwd)) {
     throw new Error('工作目录不存在，无法创建快照')
   }
@@ -212,7 +222,7 @@ async function createCheckpoint(cwd, label, agentId = 'manual') {
 }
 
 function listCheckpoints(cwd) {
-  if (!cwd || !fs.existsSync(cwd)) return []
+  if (!cwd || /^gdrive:\/\//i.test(String(cwd).trim()) || !fs.existsSync(cwd)) return []
   return loadIndex(cwd).map((cp) => ({
     id: cp.id,
     label: cp.label,

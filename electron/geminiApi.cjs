@@ -5,6 +5,8 @@ const { execFileSync, spawn } = require('child_process')
 const { isPathSameOrInside } = require('./pathSafety.cjs')
 const draftsEngine = require('./draftsEngine.cjs')
 const toolApproval = require('./toolApproval.cjs')
+const systemProxy = require('./systemProxy.cjs')
+const cloudDriveEngine = require('./cloudDriveEngine.cjs')
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta'
 
@@ -409,7 +411,7 @@ function buildGeminiToolDeclarations(mode) {
     },
     {
       name: 'save_local_draft',
-      description: 'Save a Markdown draft to the user local drafts directory (AI_DESK_DRAFTS_DIR / default drafts folder).',
+      description: 'Save a Markdown draft (defaults to Google Drive cloud when connected, with optional local mirror to AI_DESK_DRAFTS_DIR).',
       parameters: {
         type: 'OBJECT',
         properties: {
@@ -425,14 +427,41 @@ function buildGeminiToolDeclarations(mode) {
         required: ['content'],
       },
     },
+    {
+      name: 'cloud_list_dir',
+      description: 'List folders and files inside Google Drive cloud workspace (e.g. gdrive:// or gdrive://科研写作工作区).',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          cloudUri: {
+            type: 'STRING',
+            description: 'Cloud URI starting with gdrive:// (defaults to active cloud workspace or gdrive://).',
+          },
+        },
+      },
+    },
+    {
+      name: 'cloud_read_file',
+      description: 'Read a text/Markdown/code/CSV file directly from Google Drive cloud workspace.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          cloudUri: {
+            type: 'STRING',
+            description: 'Cloud URI of the file, e.g. gdrive://AI-Desk-Drafts/note.md.',
+          },
+        },
+        required: ['cloudUri'],
+      },
+    },
   ]
 
-  // 仅在受控可写 (edit) 或自动执行 (auto) 模式下暴露写文件与终端执行工具
+  // 仅在受控可写 (edit) 或自动执行 (auto) 模式下暴露写文件、写云端与终端执行工具
   if (mode !== 'safe') {
     decls.push(
       {
         name: 'write_file',
-        description: 'Create or overwrite a text/code file inside the active workspace.',
+        description: 'Create or overwrite a text/code file inside the active workspace (works on both gdrive:// cloud workspaces and local folders).',
         parameters: {
           type: 'OBJECT',
           properties: {
@@ -446,6 +475,24 @@ function buildGeminiToolDeclarations(mode) {
             },
           },
           required: ['relPath', 'content'],
+        },
+      },
+      {
+        name: 'cloud_write_file',
+        description: 'Create or overwrite a lightweight text/Markdown/code file directly in Google Drive cloud storage.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            cloudUri: {
+              type: 'STRING',
+              description: 'Target cloud URI, e.g. gdrive://AI-Desk-Drafts/report.md.',
+            },
+            content: {
+              type: 'STRING',
+              description: 'Full UTF-8 content to upload to Google Drive.',
+            },
+          },
+          required: ['cloudUri', 'content'],
         },
       },
       {
@@ -480,7 +527,7 @@ function runShellOnce(cwd, command, signal) {
       cwd,
       shell: false,
       windowsHide: true,
-      env: { ...process.env, NO_COLOR: '1' },
+      env: systemProxy.buildCliEnv(),
     })
 
     let stdout = ''
@@ -611,9 +658,88 @@ async function executeGeminiLocalTool({
 }) {
   const name = fc.name
   const args = fc.args && typeof fc.args === 'object' ? fc.args : {}
-  const baseCwd = cwd && fs.existsSync(cwd) ? path.resolve(cwd) : process.cwd()
+  const isCloudWorkspace = cloudDriveEngine.isCloudPath(cwd)
+  const baseCwd = isCloudWorkspace
+    ? cloudDriveEngine.getEffectiveLocalCwd(cwd)
+    : cwd && fs.existsSync(cwd)
+      ? path.resolve(cwd)
+      : process.cwd()
+
+  if (name === 'cloud_list_dir') {
+    const uri = cloudDriveEngine.isCloudPath(args.cloudUri)
+      ? args.cloudUri
+      : isCloudWorkspace
+        ? cwd
+        : cloudDriveEngine.getDefaultCloudUri()
+    const items = await cloudDriveEngine.listCloudFiles(uri, { recursive: false })
+    return {
+      cloudUri: uri,
+      items: items.slice(0, 120).map((it) => ({
+        name: it.name,
+        type: it.isDir ? 'dir' : 'file',
+        size: it.size,
+        cloudUri: it.cloudUri,
+      })),
+    }
+  }
+
+  if (name === 'cloud_read_file') {
+    const uri = String(args.cloudUri || '').trim()
+    if (!cloudDriveEngine.isCloudPath(uri)) {
+      return { error: '请提供 gdrive:// 开头的云端文件路径' }
+    }
+    const file = await cloudDriveEngine.readCloudFile(uri, '')
+    return {
+      cloudUri: file.cloudUri,
+      kind: file.kind,
+      size: file.size,
+      content: (file.content || file.note || '').slice(0, 24000),
+    }
+  }
+
+  if (name === 'cloud_write_file') {
+    if (mode === 'safe') {
+      return { error: '当前处于「安全询问」只读保护，请切换至「受控可写」或「自动执行」后再写入云端。' }
+    }
+    const uri = String(args.cloudUri || '').trim()
+    if (!cloudDriveEngine.isCloudPath(uri)) {
+      return { error: '请提供 gdrive:// 开头的云端文件路径' }
+    }
+    if (mode === 'edit') {
+      const verdict = await toolApproval.requestToolApproval(
+        {
+          requestId,
+          agentId: 'gemini',
+          toolName: 'cloud_write_file',
+          summary: `上传并写入 Google Drive 云端文件：${uri}`,
+          argsPreview: String(args.content || '').slice(0, 900),
+          risk: 'write',
+        },
+        onEvent,
+        signal,
+      )
+      if (!verdict.approved) {
+        return { denied: true, reason: verdict.reason || '用户拒绝了云端写入操作' }
+      }
+    }
+    return cloudDriveEngine.writeCloudFile(uri, '', String(args.content ?? ''))
+  }
 
   if (name === 'list_directory') {
+    if (isCloudWorkspace) {
+      const rel = String(args.relPath || '').trim()
+      const targetUri =
+        rel && rel !== '.' ? cloudDriveEngine.joinCloudUri(cwd, rel) : cwd
+      const items = await cloudDriveEngine.listCloudFiles(targetUri, { recursive: false })
+      return {
+        dir: targetUri,
+        items: items.slice(0, 120).map((it) => ({
+          name: it.name,
+          type: it.isDir ? 'dir' : 'file',
+          size: it.size,
+        })),
+      }
+    }
     const targetDir = resolveWorkspaceSafePath(baseCwd, args.relPath || '.', extraDirs)
     if (!fs.existsSync(targetDir)) return { error: `目录不存在：${args.relPath || '.'}` }
     const entries = fs.readdirSync(targetDir, { withFileTypes: true }).slice(0, 120)
@@ -627,6 +753,15 @@ async function executeGeminiLocalTool({
   }
 
   if (name === 'read_file') {
+    if (isCloudWorkspace && !path.isAbsolute(String(args.relPath || ''))) {
+      const file = await cloudDriveEngine.readCloudFile(cwd, args.relPath)
+      return {
+        path: file.cloudUri,
+        kind: file.kind,
+        size: file.size,
+        content: (file.content || file.note || '').slice(0, 24000),
+      }
+    }
     const target = resolveWorkspaceSafePath(baseCwd, args.relPath, extraDirs)
     if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
       return { error: `文件不存在或为目录：${args.relPath}` }
@@ -687,13 +822,19 @@ async function executeGeminiLocalTool({
   }
 
   if (name === 'save_local_draft') {
+    const cloudSt = await cloudDriveEngine.getCloudStatus()
+    const useCloud = cloudSt.connected && cloudSt.defaultMode === 'cloud'
+    const targetDesc = useCloud
+      ? `Google Drive 云端 (${cloudDriveEngine.buildCloudUri(cloudSt.defaultDraftsCloudDir)})`
+      : draftsEngine.getDefaultDraftsDir()
+
     if (mode !== 'auto') {
       const verdict = await toolApproval.requestToolApproval(
         {
           requestId,
           agentId: 'gemini',
           toolName: 'save_local_draft',
-          summary: `保存草稿到 ${draftsEngine.getDefaultDraftsDir()}：${args.filename || '自动命名.md'}`,
+          summary: `保存草稿到 ${targetDesc}：${args.filename || '自动命名.md'}`,
           argsPreview: String(args.content || '').slice(0, 600),
           risk: 'write',
         },
@@ -703,6 +844,14 @@ async function executeGeminiLocalTool({
       if (!verdict.approved) {
         return { denied: true, reason: verdict.reason || '用户拒绝了草稿保存请求' }
       }
+    }
+    if (useCloud) {
+      return cloudDriveEngine.saveCloudDraft({
+        filename: args.filename || '',
+        content: args.content || '',
+        copyAttachments: false,
+        mirrorToLocal: cloudSt.mirrorDraftsToLocal,
+      })
     }
     const saved = draftsEngine.saveLocalDraft({
       filename: args.filename || '',
@@ -714,7 +863,27 @@ async function executeGeminiLocalTool({
 
   if (name === 'write_file') {
     if (mode === 'safe') {
-      return { error: '当前处于「只读规划」模式，禁止修改文件。请切换至「受控可写」或「自动执行」模式。' }
+      return { error: '当前处于「安全询问」模式，禁止修改文件。请切换至「受控可写」或「自动执行」模式。' }
+    }
+    if (isCloudWorkspace) {
+      if (mode === 'edit') {
+        const verdict = await toolApproval.requestToolApproval(
+          {
+            requestId,
+            agentId: 'gemini',
+            toolName: 'write_file',
+            summary: `写入 Google Drive 云端文件：${cloudDriveEngine.joinCloudUri(cwd, args.relPath)}`,
+            argsPreview: String(args.content || '').slice(0, 900),
+            risk: 'write',
+          },
+          onEvent,
+          signal,
+        )
+        if (!verdict.approved) {
+          return { denied: true, reason: verdict.reason || '用户拒绝了云端文件写入操作' }
+        }
+      }
+      return cloudDriveEngine.writeCloudFile(cwd, args.relPath, String(args.content ?? ''))
     }
     const target = resolveWorkspaceSafePath(baseCwd, args.relPath, [])
     if (mode === 'edit') {
@@ -851,12 +1020,17 @@ async function streamGeminiChat(
 
   const workContents = [...baseHistory, { role: 'user', parts: userParts }]
 
-  const workspaceDir = cwd && fs.existsSync(cwd) ? path.resolve(cwd) : ''
+  const isCloudWs = cloudDriveEngine.isCloudPath(cwd)
+  const workspaceDir = isCloudWs
+    ? cwd
+    : cwd && fs.existsSync(cwd)
+      ? path.resolve(cwd)
+      : ''
   const useTools = Boolean(enableTools && workspaceDir)
   const systemSegments = [
     systemPrompt ? String(systemPrompt).trim() : '',
     useTools
-      ? `You are AI Desk's local multimodal agent powered by Gemini API.\nActive workspace: ${workspaceDir}\nExecution mode: ${mode} (${mode === 'safe' ? 'read-only tools only' : mode === 'edit' ? 'writes/commands require user approval card' : 'auto-approved local tools'}).\nUse the provided local tools (list_directory, read_file, search_in_workspace, list_skills, read_skill${mode !== 'safe' ? ', write_file, run_shell_command' : ''}, save_local_draft) whenever the user asks about local files, workspace code, skills, or saving drafts.`
+      ? `You are AI Desk's local & cloud multimodal agent powered by Gemini API.\nActive workspace: ${workspaceDir}${isCloudWs ? ' (Google Drive Cloud-First Workspace)' : ''}\nExecution mode: ${mode} (${mode === 'safe' ? 'read-only tools only' : mode === 'edit' ? 'writes/commands require user approval card' : 'auto-approved tools'}).\nUse the provided tools (list_directory, read_file, search_in_workspace, cloud_list_dir, cloud_read_file, list_skills, read_skill${mode !== 'safe' ? ', write_file, cloud_write_file, run_shell_command' : ''}, save_local_draft) whenever the user asks about files, cloud Drive content, workspace code, skills, or saving drafts.`
       : '',
     skillsBundle ? String(skillsBundle).trim() : '',
   ].filter(Boolean)
@@ -928,13 +1102,30 @@ async function streamGeminiChat(
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       let response = await doFetch(allowThinking, allowTools, activeModel)
 
-      if (response.status === 503 && activeModel !== 'gemini-3.5-flash-lite') {
+      if (
+        (response.status === 503 || response.status === 429) &&
+        round === 0 &&
+        activeModel !== 'gemini-3.5-flash-lite'
+      ) {
+        const reasonLabel = response.status === 429 ? '当前 API Key 额度受限 (429)' : '临时高负载 (503)'
+        const prevModel = activeModel
         activeModel = 'gemini-3.5-flash-lite'
         onEvent({
           requestId,
           agentId: 'gemini',
+          type: 'step',
+          step: {
+            id: `gem-fallback-${Date.now()}`,
+            kind: 'tool',
+            title: `${prevModel} ${reasonLabel}，已自动无缝切换至 ${activeModel}`,
+            status: 'done',
+          },
+        })
+        onEvent({
+          requestId,
+          agentId: 'gemini',
           type: 'raw',
-          text: `[Gemini API] ${resolvedModel} 临时高负载 (503)，已自动切换至 ${activeModel} 重试`,
+          text: `[Gemini API] ${prevModel} ${reasonLabel}，已自动切换至 ${activeModel} 重试`,
         })
         response = await doFetch(allowThinking, allowTools, activeModel)
       }

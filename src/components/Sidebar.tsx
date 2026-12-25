@@ -16,32 +16,28 @@ import {
   PanelLeftClose,
   ArrowLeft,
   ArrowRight,
-  Clock,
   Puzzle,
   ChevronDown,
   Gauge,
   Activity,
   FolderOpen,
 } from 'lucide-react'
-import type { AgentHealthInfo, AgentId, Thread } from '../types'
-import { AGENTS, getAgentMeta } from '../types'
+import type { AgentId, Thread } from '../types'
+import { getAgentMeta } from '../types'
 
 interface SidebarProps {
   threads: Thread[]
   activeThreadId: string | null
-  activeView: 'chat' | 'arena' | 'automations'
-  agentsHealth: Record<AgentId, AgentHealthInfo | undefined>
+  activeView: 'chat' | 'arena'
   runningThreadIds: Set<string>
   canGoBack: boolean
   canGoForward: boolean
-  activeAutomationsCount: number
   onGoBack: () => void
   onGoForward: () => void
   onCollapseSidebar: () => void
   onSelectThread: (threadId: string) => void
   onNewThread: (agentId?: AgentId) => void
   onEnterArena: () => void
-  onEnterAutomations: () => void
   onOpenPlugins: () => void
   onOpenQuota: () => void
   onOpenDoctor: () => void
@@ -76,18 +72,15 @@ export function Sidebar({
   threads,
   activeThreadId,
   activeView,
-  agentsHealth,
   runningThreadIds,
   canGoBack,
   canGoForward,
-  activeAutomationsCount,
   onGoBack,
   onGoForward,
   onCollapseSidebar,
   onSelectThread,
   onNewThread,
   onEnterArena,
-  onEnterAutomations,
   onOpenPlugins,
   onOpenQuota,
   onOpenDoctor,
@@ -237,7 +230,7 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* 主操作区（完全对齐并超越截图二：+ 新建对话 / 自动化 / 插件 / 多 AI 竞技场） */}
+      {/* 极简主操作区：+ 新建对话 / 技能与插件 / 多 AI 竞技场 */}
       <div className="shrink-0 space-y-1 px-2.5 pt-2.5 pb-2">
         <button
           type="button"
@@ -252,40 +245,14 @@ export function Sidebar({
 
         <button
           type="button"
-          onClick={onEnterAutomations}
-          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-[13px] font-medium transition ${
-            activeView === 'automations'
-              ? 'bg-stone-900 text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-900'
-              : 'text-stone-700 hover:bg-stone-200/65 dark:text-zinc-300 dark:hover:bg-zinc-800/70'
-          }`}
-        >
-          <span className="inline-flex items-center gap-2.5">
-            <Clock className="h-4 w-4 opacity-80" />
-            自动化
-          </span>
-          {activeAutomationsCount > 0 && (
-            <span
-              className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
-                activeView === 'automations'
-                  ? 'bg-white/20 text-white dark:bg-zinc-900/15 dark:text-zinc-900'
-                  : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
-              }`}
-            >
-              {activeAutomationsCount}
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
           onClick={onOpenPlugins}
           className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-[13px] font-medium text-stone-700 transition hover:bg-stone-200/65 dark:text-zinc-300 dark:hover:bg-zinc-800/70"
         >
           <span className="inline-flex items-center gap-2.5">
             <Puzzle className="h-4 w-4 opacity-80" />
-            插件
+            技能 / 插件
           </span>
-          <span className="text-[10px] text-stone-400">MCP / ACP</span>
+          <span className="text-[10px] text-stone-400">Skills · MCP</span>
         </button>
 
         <button
@@ -521,37 +488,6 @@ export function Sidebar({
             )
           })
         )}
-      </div>
-
-      {/* 底部快速指定引擎新建对话 */}
-      <div className="shrink-0 border-t border-stone-200/80 p-2.5 dark:border-zinc-800">
-        <div className="mb-1.5 px-1 text-[10.5px] font-medium text-stone-400 dark:text-zinc-500">
-          指定本地 AI 新建对话
-        </div>
-        <div className="grid grid-cols-2 gap-1.5">
-          {AGENTS.map((a) => {
-            const h = agentsHealth[a.id]
-            return (
-              <button
-                key={a.id}
-                type="button"
-                onClick={() => onNewThread(a.id)}
-                className="flex items-center gap-1.5 rounded-lg border border-stone-200/80 bg-white/80 px-2 py-1 text-[11.5px] font-medium text-stone-700 transition hover:bg-white hover:shadow-2xs dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-300 dark:hover:bg-zinc-800"
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    !h?.available
-                      ? 'bg-stone-300'
-                      : h.rateLimited
-                        ? 'bg-amber-500'
-                        : a.dotClass
-                  }`}
-                />
-                <span className="truncate">{a.shortLabel}</span>
-              </button>
-            )
-          })}
-        </div>
       </div>
     </aside>
   )

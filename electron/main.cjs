@@ -26,6 +26,7 @@ const screenCapture = require('./screenCapture.cjs')
 const localServer = require('./localServer.cjs')
 const workspaceEngine = require('./workspaceEngine.cjs')
 const checkpointEngine = require('./checkpointEngine.cjs')
+const cloudDriveEngine = require('./cloudDriveEngine.cjs')
 const {
   isPathSameOrInside,
   isSafeExistingLocalPath,
@@ -33,6 +34,20 @@ const {
 
 const isDev = process.argv.includes('--dev')
 let mainWindow = null
+
+// 单实例锁：杜绝 Windows 双开多个 AI Desk 窗口互相抢占 3845 端口与覆写 threads.json
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    }
+  })
+}
 
 // 维护用户明确授权过的工作区目录白名单，供 aidesk-asset:// 协议安全校验
 const allowedAssetRoots = new Set()
@@ -47,6 +62,7 @@ function isAllowedAssetPath(targetPath) {
   if (!isSafeExistingLocalPath(targetPath)) return false
   const resolved = path.resolve(targetPath)
   if (isPathSameOrInside(store.getAttachmentsDir(), resolved)) return true
+  if (isPathSameOrInside(store.getCloudCacheDir(), resolved)) return true
   for (const root of allowedAssetRoots) {
     if (isPathSameOrInside(root, resolved)) return true
   }
@@ -170,9 +186,63 @@ ipcMain.handle('agents:listModels', async (_e, { agentId, forceRefresh }) =>
 )
 ipcMain.handle('quota:fetchAll', async () => quotaEngine.fetchAllQuotas())
 ipcMain.handle('server:getInfo', async () => localServer.getServerInfo())
-ipcMain.handle('drafts:getConfig', async () => draftsEngine.getDraftsConfig())
-ipcMain.handle('drafts:list', async (_e, dirPath) => draftsEngine.listLocalDrafts(dirPath))
-ipcMain.handle('drafts:save', async (_e, payload) => draftsEngine.saveLocalDraft(payload || {}))
+ipcMain.handle('drafts:getConfig', async () => {
+  const localCfg = draftsEngine.getDraftsConfig()
+  const cloudSt = await cloudDriveEngine.getCloudStatus()
+  return {
+    ...localCfg,
+    cloudConnected: cloudSt.connected,
+    defaultMode: cloudSt.defaultMode,
+    defaultCloudDir: cloudDriveEngine.buildCloudUri(cloudSt.defaultDraftsCloudDir),
+    mirrorDraftsToLocal: cloudSt.mirrorDraftsToLocal,
+  }
+})
+ipcMain.handle('drafts:list', async (_e, dirPath) => {
+  if (cloudDriveEngine.isCloudPath(dirPath)) {
+    return cloudDriveEngine.listCloudDrafts(dirPath)
+  }
+  return draftsEngine.listLocalDrafts(dirPath)
+})
+ipcMain.handle('drafts:save', async (_e, payload) => {
+  const body = payload || {}
+  if (body.saveToCloud || cloudDriveEngine.isCloudPath(body.dirPath)) {
+    return cloudDriveEngine.saveCloudDraft({
+      title: body.title || '',
+      filename: body.filename || '',
+      content: body.content ?? '',
+      cloudDir: cloudDriveEngine.isCloudPath(body.dirPath) ? body.dirPath : body.cloudDir || '',
+      attachments: Array.isArray(body.attachments) ? body.attachments : [],
+      copyAttachments: body.copyAttachments !== false,
+      mirrorToLocal: body.mirrorToLocal !== false,
+      localMirrorDir: body.localMirrorDir || '',
+    })
+  }
+  return draftsEngine.saveLocalDraft(body)
+})
+ipcMain.handle('cloud:status', async () => cloudDriveEngine.getCloudStatus())
+ipcMain.handle('cloud:updateConfig', async (_e, patch) => {
+  cloudDriveEngine.updateCloudConfig(patch || {})
+  return cloudDriveEngine.getCloudStatus()
+})
+ipcMain.handle('cloud:startAuth', async (_e, remoteName) =>
+  cloudDriveEngine.startCloudAuth(remoteName || ''),
+)
+ipcMain.handle('cloud:cancelAuth', async () => cloudDriveEngine.cancelCloudAuth())
+ipcMain.handle('cloud:listFolders', async (_e, { uri, refresh }) => {
+  const target = uri || cloudDriveEngine.getDefaultCloudUri()
+  const folders = await cloudDriveEngine.listCloudFiles(target, {
+    recursive: false,
+    dirsOnly: true,
+    forceRefresh: Boolean(refresh),
+  })
+  return { uri: target, folders }
+})
+ipcMain.handle('cloud:mkdir', async (_e, { uri, name }) =>
+  cloudDriveEngine.createCloudFolder(uri || cloudDriveEngine.getDefaultCloudUri(), name || ''),
+)
+ipcMain.handle('cloud:attach', async (_e, { cwd, relPath }) =>
+  cloudDriveEngine.attachCloudFile(cwd, relPath || ''),
+)
 ipcMain.handle('drafts:pickDir', async (_e, currentDir) => {
   if (!mainWindow) return null
   const defaultDrafts = draftsEngine.getDefaultDraftsDir()
@@ -339,19 +409,14 @@ ipcMain.handle('attachments:captureScreen', async () => {
 
 // --- 4. 工作区、完整 Git / Worktree / Arena 隔离沙箱与统一配置矩阵 IPC ---
 ipcMain.handle('workspace:default', async () => {
-  const defaultDrafts = draftsEngine.getDefaultDraftsDir()
-  const def = app.isPackaged
-    ? fs.existsSync(defaultDrafts)
-      ? defaultDrafts
-      : app.getPath('documents')
-    : fs.existsSync(defaultDrafts)
-      ? defaultDrafts
-      : path.resolve(__dirname, '..')
-  allowWorkspaceRoot(def)
+  const def = cloudDriveEngine.getDefaultWorkspaceUriOrPath()
+  if (!cloudDriveEngine.isCloudPath(def)) {
+    allowWorkspaceRoot(def)
+  }
   return def
 })
 ipcMain.handle('workspace:register', async (_e, cwd) => {
-  allowWorkspaceRoot(cwd)
+  if (!cloudDriveEngine.isCloudPath(cwd)) allowWorkspaceRoot(cwd)
   return true
 })
 ipcMain.handle('workspace:pick', async () => {
@@ -365,17 +430,31 @@ ipcMain.handle('workspace:pick', async () => {
   return result.filePaths[0]
 })
 ipcMain.handle('workspace:listFiles', async (_e, cwd) => {
+  if (cloudDriveEngine.isCloudPath(cwd)) {
+    return cloudDriveEngine.listCloudFiles(cwd, { recursive: true, maxDepth: 2 })
+  }
   allowWorkspaceRoot(cwd)
   return workspaceEngine.listWorkspaceFiles(cwd)
 })
 ipcMain.handle('workspace:readFile', async (_e, { cwd, relPath }) => {
+  if (cloudDriveEngine.isCloudPath(cwd)) {
+    return cloudDriveEngine.readCloudFile(cwd, relPath)
+  }
   allowWorkspaceRoot(cwd)
   return workspaceEngine.readWorkspaceFile(cwd, relPath)
 })
-ipcMain.handle('workspace:saveFile', async (_e, { cwd, relPath, content }) =>
-  workspaceEngine.saveWorkspaceFile(cwd, relPath, content),
-)
-ipcMain.handle('git:status', async (_e, cwd) => workspaceEngine.getGitStatus(cwd))
+ipcMain.handle('workspace:saveFile', async (_e, { cwd, relPath, content }) => {
+  if (cloudDriveEngine.isCloudPath(cwd)) {
+    return cloudDriveEngine.writeCloudFile(cwd, relPath, content)
+  }
+  return workspaceEngine.saveWorkspaceFile(cwd, relPath, content)
+})
+ipcMain.handle('git:status', async (_e, cwd) => {
+  if (cloudDriveEngine.isCloudPath(cwd)) {
+    return { isGitRepo: false, branch: null, files: [], worktrees: [] }
+  }
+  return workspaceEngine.getGitStatus(cwd)
+})
 ipcMain.handle('git:diff', async (_e, { cwd, relPath }) =>
   workspaceEngine.getGitDiff(cwd, relPath),
 )
@@ -581,8 +660,13 @@ app.whenReady().then(async () => {
   })
 })
 
+app.on('before-quit', () => {
+  cliRunner.shutdown()
+  localServer.stopLocalServer()
+})
+
 app.on('window-all-closed', () => {
-  cliRunner.cancelAll()
+  cliRunner.shutdown()
   localServer.stopLocalServer()
   if (process.platform !== 'darwin') {
     app.quit()

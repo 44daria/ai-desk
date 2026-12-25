@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
+import type { Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
@@ -7,6 +8,17 @@ import rehypeHighlight from 'rehype-highlight'
 import mermaid from 'mermaid'
 import { Check, Copy, Eye, Sparkles, Loader2 } from 'lucide-react'
 import type { ArtifactItem } from '../types'
+
+// 模块级常量插件数组：避免每次流式 delta 渲染都重建 react-markdown 的 unified 解析管线
+const REMARK_PLUGINS = [remarkGfm, remarkMath]
+const REHYPE_PLUGINS_FULL = [
+  rehypeKatex,
+  [rehypeHighlight, { detect: true, ignoreMissing: true }] as [
+    typeof rehypeHighlight,
+    { detect: boolean; ignoreMissing: boolean },
+  ],
+]
+const REHYPE_PLUGINS_STREAM_FAST = [rehypeKatex]
 
 let lastMermaidDark: boolean | null = null
 
@@ -222,87 +234,95 @@ interface MarkdownRendererProps {
  * - 流式 Mermaid 防闪烁渲染
  * - KaTeX 数学公式 + 语法高亮 + HTML/SVG Artifact 一键预览
  */
-export function MarkdownRenderer({
+export const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   darkMode,
   isStreaming = false,
   onOpenArtifact,
 }: MarkdownRendererProps) {
+  // 长文流式生成期间跳过全量语法自动嗅探，结束瞬间自动补全全量语法高亮，杜绝长代码卡顿
+  const rehypePlugins =
+    isStreaming && content.length > 3500
+      ? REHYPE_PLUGINS_STREAM_FAST
+      : REHYPE_PLUGINS_FULL
+
+  const components = useMemo<Components>(
+    () => ({
+      a({ href, children }) {
+        return (
+          <a
+            href={href}
+            onClick={(e) => {
+              e.preventDefault()
+              if (href && /^https?:\/\//i.test(href)) {
+                void window.aiDesk?.openExternalUrl(href)
+              }
+            }}
+            title={href}
+          >
+            {children}
+          </a>
+        )
+      },
+      pre({ children }) {
+        return <>{children}</>
+      },
+      code({ className, children, ...props }) {
+        const match = /language-([a-zA-Z0-9_-]+)/.exec(className || '')
+        const rawText = extractText(children).replace(/\n$/, '')
+        const isBlock = Boolean(match) || rawText.includes('\n')
+
+        if (!isBlock) {
+          return (
+            <code
+              className="rounded-md bg-stone-100 px-1.5 py-0.5 font-mono text-[12.5px] text-stone-800 dark:bg-zinc-800 dark:text-zinc-200"
+              {...props}
+            >
+              {children}
+            </code>
+          )
+        }
+
+        const lang = match?.[1]?.toLowerCase() || ''
+        if (lang === 'mermaid') {
+          return (
+            <MermaidDiagram
+              code={rawText}
+              darkMode={darkMode}
+              isStreaming={isStreaming}
+              onOpenArtifact={onOpenArtifact}
+            />
+          )
+        }
+
+        return (
+          <CodeBlockCard
+            language={lang}
+            code={rawText}
+            onOpenArtifact={onOpenArtifact}
+          >
+            <code className={className} {...props}>
+              {children}
+            </code>
+          </CodeBlockCard>
+        )
+      },
+    }),
+    [darkMode, isStreaming, onOpenArtifact],
+  )
+
   return (
     <div className="ai-prose text-stone-800 dark:text-zinc-200">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[
-          rehypeKatex,
-          [rehypeHighlight, { detect: true, ignoreMissing: true }],
-        ]}
-        components={{
-          a({ href, children }) {
-            return (
-              <a
-                href={href}
-                onClick={(e) => {
-                  e.preventDefault()
-                  if (href && /^https?:\/\//i.test(href)) {
-                    void window.aiDesk?.openExternalUrl(href)
-                  }
-                }}
-                title={href}
-              >
-                {children}
-              </a>
-            )
-          },
-          pre({ children }) {
-            return <>{children}</>
-          },
-          code({ className, children, ...props }) {
-            const match = /language-([a-zA-Z0-9_-]+)/.exec(className || '')
-            const rawText = extractText(children).replace(/\n$/, '')
-            const isBlock = Boolean(match) || rawText.includes('\n')
-
-            if (!isBlock) {
-              return (
-                <code
-                  className="rounded-md bg-stone-100 px-1.5 py-0.5 font-mono text-[12.5px] text-stone-800 dark:bg-zinc-800 dark:text-zinc-200"
-                  {...props}
-                >
-                  {children}
-                </code>
-              )
-            }
-
-            const lang = match?.[1]?.toLowerCase() || ''
-            if (lang === 'mermaid') {
-              return (
-                <MermaidDiagram
-                  code={rawText}
-                  darkMode={darkMode}
-                  isStreaming={isStreaming}
-                  onOpenArtifact={onOpenArtifact}
-                />
-              )
-            }
-
-            return (
-              <CodeBlockCard
-                language={lang}
-                code={rawText}
-                onOpenArtifact={onOpenArtifact}
-              >
-                <code className={className} {...props}>
-                  {children}
-                </code>
-              </CodeBlockCard>
-            )
-          },
-        }}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={rehypePlugins}
+        components={components}
       >
         {content}
       </ReactMarkdown>
     </div>
   )
-}
+})
 
 function extractText(node: React.ReactNode): string {
   if (typeof node === 'string') return node

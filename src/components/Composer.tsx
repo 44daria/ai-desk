@@ -8,7 +8,6 @@ import {
   FileAudio,
   FileVideo,
   AtSign,
-  BookOpen,
   Mic,
   MicOff,
   ShieldAlert,
@@ -32,7 +31,6 @@ export type SlashCmdId =
   | 'audit'
   | 'handoff'
   | 'checkpoint'
-  | 'prompt'
   | 'clear'
 
 const SLASH_COMMANDS: Array<{
@@ -45,7 +43,6 @@ const SLASH_COMMANDS: Array<{
   { id: 'audit', cmd: '/audit', label: '呼叫同行交叉审稿', hint: '用第二位只读 AI 审阅最新回答' },
   { id: 'handoff', cmd: '/handoff', label: '跨 AI 热交接', hint: '带上下文摘要切给另一个本地 CLI' },
   { id: 'checkpoint', cmd: '/checkpoint', label: '创建时光机快照', hint: '立即保存当前目录可回滚检查点' },
-  { id: 'prompt', cmd: '/prompt', label: '打开 Prompt 模板库', hint: '插入带填槽变量的常用提示词' },
   { id: 'clear', cmd: '/clear', label: '清空输入框', hint: '清空当前草稿与附件' },
 ]
 
@@ -75,7 +72,6 @@ export interface ComposerProps {
   onRemoveAttachment: (id: string) => void
   onAttachWorkspaceFile: (relPath: string) => void
   onOpenCaptureModal: () => void
-  onOpenPrompts: () => void
   onSlashCommand: (cmd: SlashCmdId) => void
   onOpenLightbox: (img: { src: string; title: string; localPath?: string }) => void
   onPreviewAttachment: (att: AttachmentItem) => void
@@ -127,7 +123,6 @@ export function Composer({
   onRemoveAttachment,
   onAttachWorkspaceFile,
   onOpenCaptureModal,
-  onOpenPrompts,
   onSlashCommand,
   onOpenLightbox,
   onPreviewAttachment,
@@ -657,15 +652,6 @@ export function Composer({
                 className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11.5px] text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
               >
                 <AtSign className="h-3.5 w-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenPrompts}
-                title="打开个人 Prompt 模板库"
-                className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11.5px] text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              >
-                <BookOpen className="h-3.5 w-3.5" />
               </button>
             </div>
 

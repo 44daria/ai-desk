@@ -5,6 +5,9 @@ const path = require('path')
 const crypto = require('crypto')
 const store = require('./store.cjs')
 const geminiApi = require('./geminiApi.cjs')
+const systemProxy = require('./systemProxy.cjs')
+const agyAcpEngine = require('./agyAcpEngine.cjs')
+const cloudDriveEngine = require('./cloudDriveEngine.cjs')
 
 const BUILTIN_AGENTS = ['agy', 'codex', 'claude', 'gemini']
 const activeRuns = new Map()
@@ -374,7 +377,12 @@ async function fetchAgentModelsUncached(agentId) {
       execFile(
         bin.command,
         [...bin.prefixArgs, 'models'],
-        { timeout: 25000, windowsHide: true, encoding: 'utf8' },
+        {
+          timeout: 25000,
+          windowsHide: true,
+          encoding: 'utf8',
+          env: systemProxy.buildCliEnv(),
+        },
         (_err, stdout) => resolve(stdout || ''),
       )
     })
@@ -544,7 +552,12 @@ async function fetchAgentModelsUncached(agentId) {
         execFile(
           bin.command,
           [...bin.prefixArgs, '--list-models'],
-          { timeout: 10000, windowsHide: true, encoding: 'utf8' },
+          {
+            timeout: 10000,
+            windowsHide: true,
+            encoding: 'utf8',
+            env: systemProxy.buildCliEnv(),
+          },
           (_err, stdout) => resolve(stdout || ''),
         )
       })
@@ -676,8 +689,9 @@ function buildSpawnSpec({
   }
 
   if (agentId === 'claude') {
+    // 彻底消除 safe 默认模式误触发 /plan 的问题：safe 映射为 default，仅 edit/auto 放宽权限
     const permMode =
-      mode === 'auto' ? 'auto' : mode === 'edit' ? 'acceptEdits' : 'plan'
+      mode === 'auto' ? 'auto' : mode === 'edit' ? 'acceptEdits' : 'default'
     const args = [
       '-p',
       '--output-format',
@@ -705,7 +719,7 @@ function buildSpawnSpec({
 
   if (agentId === 'gemini') {
     const approvalMode =
-      mode === 'auto' ? 'yolo' : mode === 'edit' ? 'auto_edit' : 'plan'
+      mode === 'auto' ? 'yolo' : mode === 'edit' ? 'auto_edit' : 'default'
     const args = [
       '--skip-trust',
       '--approval-mode',
@@ -766,6 +780,22 @@ function parseJsonEvent(agentId, rawLine, state) {
   // ============== 1. AGY ==============
   if (agentId === 'agy') {
     if (evt.conversation_id) state.emitSession(evt.conversation_id)
+    if (evt.event === 'init') {
+      const toolsCount = Array.isArray(evt.init?.tools) ? evt.init.tools.length : 0
+      const initStepId = 'agy-init'
+      const title =
+        toolsCount > 0
+          ? `已连接本机 AGY 服务（就绪 ${toolsCount} 项工具）`
+          : '已连接本机 AGY 服务'
+      state.trackStep(initStepId, title, 'done')
+      state.emitStep({
+        id: initStepId,
+        kind: 'tool',
+        title,
+        status: 'done',
+      })
+      return
+    }
     if (evt.event === 'error' || evt.type === 'error') {
       state.fatalError =
         evt.error?.message || evt.message || JSON.stringify(evt.error || evt)
@@ -1095,13 +1125,17 @@ async function startRun(
   if (Array.isArray(skills) && skills.length > 0) {
     try {
       const skillsEngine = require('./skillsEngine.cjs')
-      skillsBundle = skillsEngine.buildSkillsPromptBundle(skills, cwd || '')
+      skillsBundle = skillsEngine.buildSkillsPromptBundle(skills, cloudDriveEngine.isCloudPath(cwd) ? '' : cwd || '')
     } catch {
       // ignore
     }
   }
 
-  // Gemini 优先走本机环境变量 GEMINI_API_KEY 直连官方多模态 Agent（支持完整工具调用 + 审批卡片 + 跨引擎 Skill 注入！）
+  // 若当前工作区位于 Google Drive 云端 (gdrive://...)，自动向所有引擎注入云端工作区上下文
+  const cloudCtx = cloudDriveEngine.buildCloudPromptContext(cwd)
+  const combinedContextBundle = [cloudCtx, skillsBundle].filter(Boolean).join('\n\n---\n\n')
+
+  // Gemini 优先走本机环境变量 GEMINI_API_KEY 直连官方多模态 Agent（支持云端/本地工具调用 + 审批卡片 + 跨引擎 Skill 注入！）
   if (agentId === 'gemini' && geminiApi.hasGeminiApiKey()) {
     const abortController = new AbortController()
     const apiState = {
@@ -1119,7 +1153,7 @@ async function startRun(
           cwd,
           mode,
           extraDirs,
-          skillsBundle,
+          skillsBundle: combinedContextBundle,
           enableTools: true,
           model,
           effort,
@@ -1170,11 +1204,32 @@ async function startRun(
     }
   }
 
-  const workingDir = cwd && fs.existsSync(cwd) ? cwd : process.cwd()
+  const workingDir = cloudDriveEngine.getEffectiveLocalCwd(cwd)
 
   // 通用 ACP（Agent Client Protocol）标准 JSON-RPC 2.0 驱动，支持用户自定义任意 ACP CLI！
   if (bin.isAcp) {
     return startAcpRun({ requestId, agentId, bin, prompt, cwd: workingDir, attachments }, onEvent)
+  }
+
+  // 官方 Antigravity (agy) 优先走持久化交互式 ACP 引擎：
+  // 原生支持工具审批卡片（彻底消除 -p 无头自动拒权半句截断）、原生多模态图片/音频直传、绝不擅自触发 /plan！
+  if (agentId === 'agy') {
+    return agyAcpEngine.startAgyAcpRun(
+      {
+        requestId,
+        bin,
+        prompt,
+        cwd: workingDir,
+        mode,
+        sessionId,
+        attachments,
+        model,
+        effort,
+        skillsBundle: combinedContextBundle,
+        extraDirs,
+      },
+      onEvent,
+    )
   }
 
   const startedAt = Date.now()
@@ -1189,184 +1244,220 @@ async function startRun(
       attachments,
       model,
       effort,
-      skillsBundle,
+      skillsBundle: combinedContextBundle,
       extraDirs,
     })
   } catch (err) {
     return { ok: false, error: err.message }
   }
 
-  const child = spawn(spec.command, spec.args, {
-    cwd: workingDir,
-    shell: false,
-    windowsHide: true,
-    env: { ...process.env, NO_COLOR: '1' },
-  })
-
-  const state = {
-    child,
-    tempFile: spec.tempFile,
-    cancelled: false,
-    sawDelta: false,
-    hasOutput: false,
-    stepCounter: 0,
-    openSteps: new Set(),
-    stepTitles: new Map(),
-    blockIndexToStepId: new Map(),
-    capturedSessionId: sessionId || null,
-    fatalError: null,
-    stderrBuffer: '',
-    trackStep(id, title, status) {
-      state.stepTitles.set(id, title)
-      if (status === 'running') state.openSteps.add(id)
-      else state.openSteps.delete(id)
-    },
-    emitDelta(text) {
-      if (!text) return
-      state.hasOutput = true
-      onEvent({ requestId, agentId, type: 'delta', text })
-    },
-    emitStep(step) {
-      onEvent({ requestId, agentId, type: 'step', step })
-    },
-    emitSession(sid) {
-      if (!sid || sid === state.capturedSessionId) return
-      state.capturedSessionId = sid
-      onEvent({ requestId, agentId, type: 'session', sessionId: sid })
-    },
-    emitUsage(usage) {
-      onEvent({ requestId, agentId, type: 'usage', usage })
-    },
-    emitRaw(line) {
-      onEvent({ requestId, agentId, type: 'raw', text: line })
-    },
-  }
-
-  activeRuns.set(requestId, state)
-  state.emitRaw(`$ ${spec.displayCmd}  [cwd: ${workingDir}]`)
-
-  if (spec.stdinText !== null && child.stdin) {
-    child.stdin.write(spec.stdinText, 'utf8')
-  }
-  if (child.stdin) {
-    child.stdin.end()
-  }
-
-  let stdoutRemainder = ''
-  child.stdout.setEncoding('utf8')
-  child.stdout.on('data', (chunk) => {
-    stdoutRemainder += chunk
-    const lines = stdoutRemainder.split(/\r?\n/)
-    stdoutRemainder = lines.pop() ?? ''
-    for (const line of lines) {
-      parseJsonEvent(agentId, line, state)
-    }
-  })
-
-  child.stderr.setEncoding('utf8')
-  child.stderr.on('data', (chunk) => {
-    const text = stripAnsi(chunk)
-    state.stderrBuffer += text
-    for (const l of text.split(/\r?\n/)) {
-      if (l.trim()) state.emitRaw(`[stderr] ${l.trim()}`)
-    }
-  })
-
   const cleanupTemp = () => {
-    if (state.tempFile && fs.existsSync(state.tempFile)) {
-      fs.unlink(state.tempFile, () => {})
+    if (spec.tempFile && fs.existsSync(spec.tempFile)) {
+      fs.unlink(spec.tempFile, () => {})
     }
   }
 
-  child.on('error', (err) => {
-    cleanupTemp()
-    activeRuns.delete(requestId)
-    onEvent({
-      requestId,
-      agentId,
-      type: 'error',
-      text: `启动 ${agentId} 失败：${err.message}`,
-      elapsedMs: Date.now() - startedAt,
+  const isTransientNetworkError = (msg) =>
+    /eligibility check failed|unexpected eof|\beof\b|econnreset|connection reset|tls handshake timeout|dial tcp/i.test(
+      String(msg || ''),
+    )
+
+  const launchAttempt = (attempt) => {
+    const cliEnv = systemProxy.buildCliEnv({}, { refresh: attempt > 0 })
+    const child = spawn(spec.command, spec.args, {
+      cwd: workingDir,
+      shell: false,
+      windowsHide: true,
+      env: cliEnv,
     })
-  })
 
-  child.on('close', (code) => {
-    cleanupTemp()
-    activeRuns.delete(requestId)
-    if (stdoutRemainder.trim()) {
-      parseJsonEvent(agentId, stdoutRemainder, state)
+    const state = {
+      child,
+      tempFile: spec.tempFile,
+      cancelled: false,
+      sawDelta: false,
+      hasOutput: false,
+      stepCounter: 0,
+      openSteps: new Set(),
+      stepTitles: new Map(),
+      blockIndexToStepId: new Map(),
+      capturedSessionId: sessionId || null,
+      fatalError: null,
+      stderrBuffer: '',
+      trackStep(id, title, status) {
+        state.stepTitles.set(id, title)
+        if (status === 'running') state.openSteps.add(id)
+        else state.openSteps.delete(id)
+      },
+      emitDelta(text) {
+        if (!text) return
+        state.hasOutput = true
+        onEvent({ requestId, agentId, type: 'delta', text })
+      },
+      emitStep(step) {
+        onEvent({ requestId, agentId, type: 'step', step })
+      },
+      emitSession(sid) {
+        if (!sid || sid === state.capturedSessionId) return
+        state.capturedSessionId = sid
+        onEvent({ requestId, agentId, type: 'session', sessionId: sid })
+      },
+      emitUsage(usage) {
+        onEvent({ requestId, agentId, type: 'usage', usage })
+      },
+      emitRaw(line) {
+        onEvent({ requestId, agentId, type: 'raw', text: line })
+      },
     }
-    finalizeRunningSteps(state)
 
-    const elapsedMs = Date.now() - startedAt
+    activeRuns.set(requestId, state)
+    const proxyHint = cliEnv.HTTPS_PROXY || cliEnv.HTTP_PROXY
+    state.emitRaw(
+      `$ ${spec.displayCmd}  [cwd: ${workingDir}${proxyHint ? ` | proxy: ${proxyHint}` : ''}${attempt > 0 ? ` | retry #${attempt}` : ''}]`,
+    )
 
-    if (state.cancelled) {
-      onEvent({
-        requestId,
-        agentId,
-        type: 'done',
-        cancelled: true,
-        elapsedMs,
-        exitCode: code,
-      })
-      return
+    if (spec.stdinText !== null && child.stdin) {
+      child.stdin.write(spec.stdinText, 'utf8')
+    }
+    if (child.stdin) {
+      child.stdin.end()
     }
 
-    const finalErr =
-      state.fatalError ||
-      (code !== 0 && !state.hasOutput
-        ? cleanStderr(state.stderrBuffer) || `进程异常退出（退出码 ${code}）`
-        : null)
-
-    if (finalErr) {
-      const rateInfo = parseRateLimitInfo(finalErr)
-      if (rateInfo) {
-        store.updateAgentHealth(agentId, {
-          lastStatus: 'rate_limited',
-          lastMessage: rateInfo.reason,
-          rateLimited: true,
-          resetAt: rateInfo.resetAt,
-          resetLabel: rateInfo.resetLabel,
-        })
-        onEvent({ requestId, agentId, type: 'rate_limit', rateLimit: rateInfo })
-      } else {
-        store.updateAgentHealth(agentId, {
-          lastStatus: 'error',
-          lastMessage: finalErr.slice(0, 260),
-          rateLimited: false,
-        })
+    let stdoutRemainder = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => {
+      stdoutRemainder += chunk
+      const lines = stdoutRemainder.split(/\r?\n/)
+      stdoutRemainder = lines.pop() ?? ''
+      for (const line of lines) {
+        parseJsonEvent(agentId, line, state)
       }
+    })
 
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk) => {
+      const text = stripAnsi(chunk)
+      state.stderrBuffer += text
+      for (const l of text.split(/\r?\n/)) {
+        if (l.trim()) state.emitRaw(`[stderr] ${l.trim()}`)
+      }
+    })
+
+    child.on('error', (err) => {
+      cleanupTemp()
+      activeRuns.delete(requestId)
       onEvent({
         requestId,
         agentId,
         type: 'error',
-        text: finalErr,
-        rateLimit: rateInfo,
+        text: `启动 ${agentId} 失败：${err.message}`,
+        elapsedMs: Date.now() - startedAt,
+      })
+    })
+
+    child.on('close', (code) => {
+      if (stdoutRemainder.trim()) {
+        parseJsonEvent(agentId, stdoutRemainder, state)
+      }
+      finalizeRunningSteps(state)
+
+      const elapsedMs = Date.now() - startedAt
+
+      if (state.cancelled) {
+        cleanupTemp()
+        activeRuns.delete(requestId)
+        onEvent({
+          requestId,
+          agentId,
+          type: 'done',
+          cancelled: true,
+          elapsedMs,
+          exitCode: code,
+        })
+        return
+      }
+
+      const finalErr =
+        state.fatalError ||
+        (code !== 0 && !state.hasOutput
+          ? cleanStderr(state.stderrBuffer) || `进程异常退出（退出码 ${code}）`
+          : null)
+
+      // 偶发 TLS/代理 EOF 抖动且尚无正文输出时，刷新系统代理后自动无感重连 1 次
+      if (finalErr && !state.hasOutput && attempt < 1 && isTransientNetworkError(finalErr)) {
+        state.emitStep({
+          id: `retry-net-${attempt + 1}`,
+          kind: 'tool',
+          title: `检测到瞬时连接波动，正在通过${systemProxy.describeProxyStatus(true)}自动重连...`,
+          status: 'running',
+        })
+        setTimeout(() => {
+          if (state.cancelled) return
+          launchAttempt(attempt + 1)
+        }, 350)
+        return
+      }
+
+      cleanupTemp()
+      activeRuns.delete(requestId)
+
+      if (finalErr) {
+        const rateInfo = parseRateLimitInfo(finalErr)
+        const displayErr =
+          !rateInfo && isTransientNetworkError(finalErr)
+            ? `${finalErr}\n（当前网络通道：${systemProxy.describeProxyStatus(false)}；如使用代理软件请确认节点正常连通）`
+            : finalErr
+
+        if (rateInfo) {
+          store.updateAgentHealth(agentId, {
+            lastStatus: 'rate_limited',
+            lastMessage: rateInfo.reason,
+            rateLimited: true,
+            resetAt: rateInfo.resetAt,
+            resetLabel: rateInfo.resetLabel,
+          })
+          onEvent({ requestId, agentId, type: 'rate_limit', rateLimit: rateInfo })
+        } else {
+          store.updateAgentHealth(agentId, {
+            lastStatus: 'error',
+            lastMessage: displayErr.slice(0, 260),
+            rateLimited: false,
+          })
+        }
+
+        onEvent({
+          requestId,
+          agentId,
+          type: 'error',
+          text: displayErr,
+          rateLimit: rateInfo,
+          elapsedMs,
+          exitCode: code,
+        })
+        return
+      }
+
+      store.updateAgentHealth(agentId, {
+        lastStatus: 'healthy',
+        lastLatencyMs: elapsedMs,
+        lastMessage: null,
+        rateLimited: false,
+        resetAt: null,
+        resetLabel: null,
+      })
+
+      onEvent({
+        requestId,
+        agentId,
+        type: 'done',
         elapsedMs,
         exitCode: code,
+        sessionId: state.capturedSessionId,
       })
-      return
-    }
-
-    store.updateAgentHealth(agentId, {
-      lastStatus: 'healthy',
-      lastLatencyMs: elapsedMs,
-      lastMessage: null,
-      rateLimited: false,
-      resetAt: null,
-      resetLabel: null,
     })
+  }
 
-    onEvent({
-      requestId,
-      agentId,
-      type: 'done',
-      elapsedMs,
-      exitCode: code,
-      sessionId: state.capturedSessionId,
-    })
-  })
+  launchAttempt(0)
 
   return { ok: true }
 }
@@ -1382,7 +1473,7 @@ function startAcpRun({ requestId, agentId, bin, prompt, cwd, attachments }, onEv
     cwd,
     shell: false,
     windowsHide: true,
-    env: { ...process.env, NO_COLOR: '1' },
+    env: systemProxy.buildCliEnv(),
   })
 
   const state = {
@@ -1639,7 +1730,7 @@ function runWorkspaceShellCommand(cwd, commandLine) {
   return new Promise((resolve) => {
     const trimmed = (commandLine || '').trim()
     if (!trimmed) return resolve({ ok: false, stdout: '', stderr: '命令为空', exitCode: 1 })
-    const workingDir = cwd && fs.existsSync(cwd) ? cwd : process.cwd()
+    const workingDir = cloudDriveEngine.getEffectiveLocalCwd(cwd)
     const started = Date.now()
 
     const shellExe =
@@ -1655,7 +1746,7 @@ function runWorkspaceShellCommand(cwd, commandLine) {
       cwd: workingDir,
       shell: false,
       windowsHide: true,
-      env: { ...process.env, NO_COLOR: '1' },
+      env: systemProxy.buildCliEnv(),
     })
 
     let stdout = ''
@@ -1770,8 +1861,9 @@ function killProcessTree(child) {
 }
 
 function cancelRun(requestId) {
+  const agyCancelled = agyAcpEngine.cancelRun(requestId)
   const entry = activeRuns.get(requestId)
-  if (!entry) return false
+  if (!entry) return agyCancelled
   entry.cancelled = true
   try {
     const toolApproval = require('./toolApproval.cjs')
@@ -1794,9 +1886,15 @@ function cancelRun(requestId) {
 }
 
 function cancelAll() {
+  agyAcpEngine.cancelAll()
   for (const [id] of activeRuns) {
     cancelRun(id)
   }
+}
+
+function shutdown() {
+  cancelAll()
+  agyAcpEngine.shutdown()
 }
 
 function clearBinCache() {
@@ -1814,5 +1912,6 @@ module.exports = {
   runWorkspaceShellCommand,
   cancelRun,
   cancelAll,
+  shutdown,
   clearBinCache,
 }

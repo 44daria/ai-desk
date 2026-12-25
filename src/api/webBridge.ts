@@ -119,6 +119,16 @@ export function ensureWebBridge() {
       apiGet(`/api/drafts/list?dir=${encodeURIComponent(dirPath)}`),
     saveLocalDraft: (payload) => apiPost('/api/drafts/save', payload),
     pickDraftsDir: async () => null,
+    getCloudStatus: () => apiGet('/api/cloud/status'),
+    updateCloudConfig: (patch) => apiPost('/api/cloud/config', patch),
+    startCloudAuth: (remoteName = '') => apiPost('/api/cloud/auth/start', { remoteName }),
+    cancelCloudAuth: () => apiPost('/api/cloud/auth/cancel', {}),
+    listCloudFolders: (uri = '', refresh = false) =>
+      apiGet(
+        `/api/cloud/folders?uri=${encodeURIComponent(uri)}&refresh=${refresh ? '1' : '0'}`,
+      ),
+    createCloudFolder: (uri, name) => apiPost('/api/cloud/mkdir', { uri, name }),
+    attachCloudFile: (cwd, relPath) => apiPost('/api/cloud/attach', { cwd, relPath }),
 
     pingAgent: (agentId, cwd) => apiPost('/api/agents/ping', { agentId, cwd }),
     loadCustomAcpAgents: () => apiGet('/api/acp'),
@@ -180,7 +190,12 @@ export function ensureWebBridge() {
       const r = await apiGet<{ cwd: string }>('/api/workspace/default')
       return r.cwd
     },
-    pickWorkspace: async () => null,
+    pickWorkspace: async () => {
+      const entered = window.prompt(
+        '请输入要切换的本机工作区绝对路径（例如 D:\\Projects\\my-app 或 ~/Projects/my-app）：',
+      )
+      return entered && entered.trim() ? entered.trim() : null
+    },
     registerWorkspace: async () => true,
     listWorkspaceFiles: (cwd) =>
       apiGet(`/api/workspace/files?cwd=${encodeURIComponent(cwd)}`),

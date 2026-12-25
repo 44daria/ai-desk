@@ -16,6 +16,16 @@ contextBridge.exposeInMainWorld('aiDesk', {
   listLocalDrafts: (dirPath) => ipcRenderer.invoke('drafts:list', dirPath),
   saveLocalDraft: (payload) => ipcRenderer.invoke('drafts:save', payload),
   pickDraftsDir: (currentDir) => ipcRenderer.invoke('drafts:pickDir', currentDir),
+  getCloudStatus: () => ipcRenderer.invoke('cloud:status'),
+  updateCloudConfig: (patch) => ipcRenderer.invoke('cloud:updateConfig', patch),
+  startCloudAuth: (remoteName) => ipcRenderer.invoke('cloud:startAuth', remoteName),
+  cancelCloudAuth: () => ipcRenderer.invoke('cloud:cancelAuth'),
+  listCloudFolders: (uri, refresh = false) =>
+    ipcRenderer.invoke('cloud:listFolders', { uri, refresh }),
+  createCloudFolder: (uri, name) =>
+    ipcRenderer.invoke('cloud:mkdir', { uri, name }),
+  attachCloudFile: (cwd, relPath) =>
+    ipcRenderer.invoke('cloud:attach', { cwd, relPath }),
   pingAgent: (agentId, cwd) => ipcRenderer.invoke('agents:ping', { agentId, cwd }),
   loadCustomAcpAgents: () => ipcRenderer.invoke('acp:load'),
   saveCustomAcpAgents: (list) => ipcRenderer.invoke('acp:save', list),

@@ -10,16 +10,11 @@ import {
   type ArenaSlotState,
   type CouncilJudgeState,
 } from './components/ArenaView'
-import {
-  AutomationsView,
-  DEFAULT_AUTOMATIONS,
-  type AutomationRule,
-} from './components/AutomationsView'
 import { StudioDrawer, type InlineDiffAuditState } from './components/StudioDrawer'
 import { CliDoctorModal } from './components/CliDoctorModal'
 import { QuotaModal } from './components/QuotaModal'
 import { SaveDraftModal } from './components/SaveDraftModal'
-import { PromptLibraryModal } from './components/PromptLibraryModal'
+import { WorkspacePickerModal } from './components/WorkspacePickerModal'
 import { CommandPalette, type CommandAction } from './components/CommandPalette'
 import { ImageLightbox } from './components/ImageLightbox'
 import { ScreenCaptureModal } from './components/ScreenCaptureModal'
@@ -37,16 +32,13 @@ import type {
   AgentQuotaInfo,
   ArtifactItem,
   AttachmentItem,
-  BackgroundTaskRecord,
   ChatMessage,
   CustomAcpAgent,
   DrawerTab,
   ExecutionMode,
-  PromptTemplate,
   QuotaSnapshot,
   SkillItem,
   StreamEvent,
-  SubagentRunRecord,
   Thread,
   TokenUsage,
   WorkspaceFileEntry,
@@ -88,23 +80,10 @@ type RequestTarget =
       subagentId: string
       judgeAgentId: AgentId
     }
-  | {
-      kind: 'helper_subagent'
-      subagentId: string
-      agentId: AgentId
-    }
-  | {
-      kind: 'automation'
-      ruleId: string
-      ruleName: string
-      autoSaveDraft: boolean
-      agentId: AgentId
-    }
 
 type NavEntry =
   | { view: 'chat'; threadId: string }
   | { view: 'arena' }
-  | { view: 'automations' }
 
 function makeId(prefix = 'id') {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
@@ -175,19 +154,9 @@ export default function App() {
   const [wideMode, setWideMode] = useState(
     () => localStorage.getItem('ai-desk-wide') === '1',
   )
-  const [automationsMode, setAutomationsMode] = useState(false)
-  const [automations, setAutomations] = useState<AutomationRule[]>(() => {
-    try {
-      const raw = localStorage.getItem('ai-desk-automations')
-      return raw ? JSON.parse(raw) : DEFAULT_AUTOMATIONS
-    } catch {
-      return DEFAULT_AUTOMATIONS
-    }
-  })
   const [navHistory, setNavHistory] = useState<NavEntry[]>([])
   const [navIndex, setNavIndex] = useState(-1)
   const [jumpToMessageId, setJumpToMessageId] = useState<string | null>(null)
-  const automationOutputsRef = useRef<Record<string, string>>({})
 
   // 会话与 Arena 状态
   const [threads, setThreads] = useState<Thread[]>([])
@@ -211,12 +180,11 @@ export default function App() {
   const [input, setInput] = useState('')
   const [attachments, setAttachments] = useState<AttachmentItem[]>([])
 
-  // 本机 CLI 健康、工作区文件、模板
+  // 本机 CLI 健康、工作区文件与本机技能库
   const [agentsHealth, setAgentsHealth] = useState<
     Record<AgentId, AgentHealthInfo | undefined>
   >({ agy: undefined, codex: undefined, claude: undefined, gemini: undefined })
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([])
-  const [prompts, setPrompts] = useState<PromptTemplate[]>([])
   const [availableSkills, setAvailableSkills] = useState<SkillItem[]>([])
   const [activeSkills, setActiveSkills] = useState<SkillItem[]>([])
   const [customAcpAgents, setCustomAcpAgents] = useState<CustomAcpAgent[]>([])
@@ -235,13 +203,14 @@ export default function App() {
     }
   })
 
-  // 右侧模块化「概览与多模态工作台」状态（默认 352px 更紧凑，把更多宽度留给主对话区）
+  // 右侧精简专业工作台状态（默认直达「文件」视图，拒绝多余概览层级）
   const [studioOpen, setStudioOpen] = useState(() => window.innerWidth >= 1120)
-  const [studioTab, setStudioTab] = useState<DrawerTab>('overview')
+  const [studioTab, setStudioTab] = useState<DrawerTab>('files')
   const [studioWidth, setStudioWidth] = useState(352)
   const [manualArtifacts, setManualArtifacts] = useState<ArtifactItem[]>([])
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null)
   const [rawLogs, setRawLogs] = useState<string[]>([])
+  const rawLogsRef = useRef<string[]>([])
   const [refreshSignal, setRefreshSignal] = useState(0)
   const [focusCheckpointId, setFocusCheckpointId] = useState<string | null>(null)
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentItem | null>(null)
@@ -254,10 +223,6 @@ export default function App() {
   })
   const diffAuditReqIdRef = useRef<string | null>(null)
 
-  // 子智能体 & 后台任务实时注册表（直接驱动概览卡片的「子智能体 [N]」与「后台任务 [N]」！）
-  const [subagents, setSubagents] = useState<SubagentRunRecord[]>([])
-  const [tasks, setTasks] = useState<BackgroundTaskRecord[]>([])
-
   // 弹窗、全窗口拖拽层、轻提示
   const [doctorOpen, setDoctorOpen] = useState(false)
   const [quotaOpen, setQuotaOpen] = useState(false)
@@ -269,7 +234,7 @@ export default function App() {
     content: string
     attachments: AttachmentItem[]
   }>({ open: false, title: '', content: '', attachments: [] })
-  const [promptsOpen, setPromptsOpen] = useState(false)
+  const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [captureOpen, setCaptureOpen] = useState(false)
   const [lightbox, setLightbox] = useState<{
@@ -318,26 +283,13 @@ export default function App() {
     setAgentsHealth(map)
   }, [])
 
-  const addTaskRecord = useCallback((task: BackgroundTaskRecord) => {
-    setTasks((prev) => [task, ...prev.slice(0, 49)])
-  }, [])
-
-  const updateTaskByRequestId = useCallback(
-    (requestId: string, patch: Partial<BackgroundTaskRecord>) => {
-      setTasks((prev) =>
-        prev.map((t) => (t.requestId === requestId ? { ...t, ...patch } : t)),
-      )
-    },
-    [],
-  )
-
-  const addSubagentRecord = useCallback((rec: SubagentRunRecord) => {
-    setSubagents((prev) => [rec, ...prev.slice(0, 39)])
-  }, [])
+  // 轻量占位回调（已精简空壳子智能体与后台任务页签，保留统一失败释放器）
+  const addTaskRecord = useCallback((_task?: unknown) => {}, [])
+  const addSubagentRecord = useCallback((_rec?: unknown) => {}, [])
 
   // R2-2 统一失败清理器：任何 !res.ok 路径都必然释放 runningRequests，杜绝 threads.json 永久停写！
   const clearFailedRequest = useCallback(
-    (requestId: string, errorText?: string, subagentId?: string) => {
+    (requestId: string, _errorText?: string, _subagentId?: string) => {
       delete requestTargetsRef.current[requestId]
       setRunningRequests((prev) => {
         if (!(requestId in prev)) return prev
@@ -345,21 +297,8 @@ export default function App() {
         delete next[requestId]
         return next
       })
-      updateTaskByRequestId(requestId, {
-        status: 'error',
-        output: errorText || '启动失败',
-      })
-      if (subagentId) {
-        setSubagents((prev) =>
-          prev.map((s) =>
-            s.id === subagentId
-              ? { ...s, status: 'error', requestId: null, errorText: errorText || '启动失败' }
-              : s,
-          ),
-        )
-      }
     },
-    [updateTaskByRequestId],
+    [],
   )
 
   const handleAcpAgentsChanged = useCallback((list: CustomAcpAgent[]) => {
@@ -404,10 +343,9 @@ export default function App() {
         setThreadsLoaded(true)
         return
       }
-      const [ws, savedThreads, savedPrompts, healthList, savedAcps] = await Promise.all([
+      const [ws, savedThreads, healthList, savedAcps] = await Promise.all([
         window.aiDesk.getDefaultWorkspace(),
         window.aiDesk.loadThreads(),
-        window.aiDesk.loadPrompts(),
         window.aiDesk.checkAgents(),
         window.aiDesk.loadCustomAcpAgents(),
       ])
@@ -415,7 +353,6 @@ export default function App() {
       handleAcpAgentsChanged(savedAcps)
       setDefaultWorkspace(ws || '')
       applyHealthList(healthList)
-      setPrompts(savedPrompts)
 
       if (savedThreads.length > 0) {
         const cleaned = savedThreads.map((th) => ({
@@ -531,15 +468,6 @@ export default function App() {
     [showToast],
   )
 
-  const saveAutomations = useCallback((next: AutomationRule[]) => {
-    setAutomations(next)
-    try {
-      localStorage.setItem('ai-desk-automations', JSON.stringify(next))
-    } catch {
-      // ignore
-    }
-  }, [])
-
   const pushNavEntry = useCallback(
     (entry: NavEntry) => {
       setNavHistory((prev) => {
@@ -564,13 +492,8 @@ export default function App() {
   const applyNavEntry = useCallback((entry: NavEntry) => {
     if (entry.view === 'arena') {
       setArenaMode(true)
-      setAutomationsMode(false)
-    } else if (entry.view === 'automations') {
-      setArenaMode(false)
-      setAutomationsMode(true)
     } else {
       setArenaMode(false)
-      setAutomationsMode(false)
       setActiveThreadId(entry.threadId)
       setManualArtifacts([])
       setSelectedArtifactId(null)
@@ -595,12 +518,11 @@ export default function App() {
     (agentId?: AgentId) => {
       const next = createFreshThread(
         agentId || activeThread?.agentId || 'agy',
-        currentWorkspace || defaultWorkspace,
+        defaultWorkspace || currentWorkspace,
       )
       setThreads((prev) => [next, ...prev])
       setActiveThreadId(next.id)
       setArenaMode(false)
-      setAutomationsMode(false)
       setManualArtifacts([])
       setSelectedArtifactId(null)
       pushNavEntry({ view: 'chat', threadId: next.id })
@@ -623,80 +545,6 @@ export default function App() {
       attachments: allAtts.length > 0 ? allAtts : attachments,
     })
   }, [activeThread, attachments, input])
-
-  const handleRunAutomation = useCallback(
-    async (rule: AutomationRule) => {
-      if (!window.aiDesk) return
-      const reqId = makeId('auto-run')
-      automationOutputsRef.current[reqId] = ''
-      setAutomations((prev) =>
-        prev.map((r) =>
-          r.id === rule.id
-            ? { ...r, lastStatus: 'running', lastRunAt: Date.now(), lastError: undefined }
-            : r,
-        ),
-      )
-
-      const target: RequestTarget = {
-        kind: 'automation',
-        ruleId: rule.id,
-        ruleName: rule.name,
-        autoSaveDraft: rule.autoSaveDraft,
-        agentId: rule.agentId,
-      }
-      requestTargetsRef.current[reqId] = target
-      setRunningRequests((prev) => ({ ...prev, [reqId]: target }))
-      addTaskRecord({
-        id: makeId('tk'),
-        requestId: reqId,
-        title: `自动化 · ${rule.name}`,
-        category: 'cli',
-        status: 'running',
-        detail: `${getAgentMeta(rule.agentId).shortLabel} · ${currentWorkspace}`,
-        createdAt: Date.now(),
-      })
-
-      const res = await window.aiDesk.runPrompt({
-        requestId: reqId,
-        agentId: rule.agentId,
-        prompt: rule.prompt,
-        cwd: currentWorkspace || defaultWorkspace,
-        mode: 'safe',
-        model: preferredModels[rule.agentId]?.model ?? null,
-        effort: preferredModels[rule.agentId]?.effort ?? null,
-      })
-
-      if (!res.ok) {
-        clearFailedRequest(reqId, res.error)
-        setAutomations((prev) =>
-          prev.map((r) =>
-            r.id === rule.id
-              ? { ...r, lastStatus: 'error', lastError: res.error || '启动失败' }
-              : r,
-          ),
-        )
-        showToast(res.error || '自动化任务启动失败')
-      } else {
-        showToast(`已触发自动化：${rule.name}`)
-      }
-    },
-    [addTaskRecord, clearFailedRequest, currentWorkspace, defaultWorkspace, preferredModels, showToast],
-  )
-
-  // 定时自动化轮询调度器（每 30 秒检查一次已开启的定时任务）
-  useEffect(() => {
-    const timer = setInterval(() => {
-      const now = Date.now()
-      for (const rule of automations) {
-        if (!rule.enabled || rule.intervalMinutes <= 0 || rule.lastStatus === 'running') continue
-        const last = rule.lastRunAt || 0
-        if (now - last >= rule.intervalMinutes * 60 * 1000) {
-          void handleRunAutomation(rule)
-        }
-      }
-    }, 30000)
-    return () => clearInterval(timer)
-  }, [automations, handleRunAutomation])
 
   // 全局快捷键（Ctrl+K 搜索 / Ctrl+B 右侧栏 / Ctrl+\ 左侧栏 / Ctrl+N 新建 / Ctrl+S 存草稿 / Alt+←→ 历史导航）
   useEffect(() => {
@@ -728,20 +576,88 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [handleNewThread, openSaveDraftForCurrent, handleGoBack, handleGoForward])
 
-  // 统一流式事件总线（驱动主对话、同行审稿、内联 Diff 审稿、Arena、Council Judge、并行子智能体与后台任务！）
+  // 统一流式事件总线（内置 RAF 33ms Delta 批合并 + rawLogs 节流，长文/千行代码流式零卡顿！）
   useEffect(() => {
     if (!window.aiDesk) return
+
+    const pendingThreadDeltas = new Map<string, { threadId: string; messageId: string; text: string }>()
+    let deltaRafId: number | null = null
+    let rawLogTimer: number | null = null
+
+    const flushPendingThreadDeltas = () => {
+      if (deltaRafId !== null) {
+        cancelAnimationFrame(deltaRafId)
+        deltaRafId = null
+      }
+      if (pendingThreadDeltas.size === 0) return
+      const batch = Array.from(pendingThreadDeltas.values())
+      pendingThreadDeltas.clear()
+      setThreads((prev) =>
+        prev.map((th) => {
+          const hits = batch.filter((b) => b.threadId === th.id)
+          if (hits.length === 0) return th
+          const msgDeltaMap = new Map<string, string>()
+          for (const h of hits) {
+            msgDeltaMap.set(h.messageId, (msgDeltaMap.get(h.messageId) || '') + h.text)
+          }
+          return {
+            ...th,
+            messages: th.messages.map((m) => {
+              const extra = msgDeltaMap.get(m.id)
+              return extra ? { ...m, content: m.content + extra } : m
+            }),
+            updatedAt: Date.now(),
+          }
+        }),
+      )
+    }
+
+    const scheduleDeltaFlush = () => {
+      if (deltaRafId !== null) return
+      deltaRafId = requestAnimationFrame(() => {
+        deltaRafId = null
+        flushPendingThreadDeltas()
+      })
+    }
+
+    const scheduleRawLogSync = () => {
+      if (rawLogTimer !== null) return
+      rawLogTimer = window.setTimeout(() => {
+        rawLogTimer = null
+        setRawLogs([...rawLogsRef.current])
+      }, 240)
+    }
+
     const unsubscribe = window.aiDesk.onStreamEvent((event: StreamEvent) => {
       if (event.type === 'raw' && event.text) {
-        setRawLogs((prev) => [...prev.slice(-450), `[${event.agentId}] ${event.text}`])
+        const nextArr = rawLogsRef.current
+        nextArr.push(`[${event.agentId}] ${event.text}`)
+        if (nextArr.length > 450) nextArr.splice(0, nextArr.length - 450)
+        scheduleRawLogSync()
         return
       }
 
       const target = requestTargetsRef.current[event.requestId]
       if (!target) return
 
-      // --- 1. 主对话线程 ---
+      // --- 1. 主对话线程（delta 走 RAF 批合并，非 delta 立即先冲刷缓冲确保严格时序） ---
       if (target.kind === 'thread') {
+        if (event.type === 'delta' && event.text) {
+          const key = `${target.threadId}:${target.messageId}`
+          const existing = pendingThreadDeltas.get(key)
+          if (existing) existing.text += event.text
+          else
+            pendingThreadDeltas.set(key, {
+              threadId: target.threadId,
+              messageId: target.messageId,
+              text: event.text,
+            })
+          scheduleDeltaFlush()
+          return
+        }
+
+        flushPendingThreadDeltas()
+
         setThreads((prev) =>
           prev.map((th) => {
             if (th.id !== target.threadId) return th
@@ -752,9 +668,6 @@ export default function App() {
 
             const nextMessages = th.messages.map((m) => {
               if (m.id !== target.messageId) return m
-              if (event.type === 'delta' && event.text) {
-                return { ...m, content: m.content + event.text }
-              }
               if (event.type === 'step' && event.step) {
                 const existing = m.steps || []
                 const idx = existing.findIndex((s) => s.id === event.step!.id)
@@ -988,94 +901,9 @@ export default function App() {
         })
       }
 
-      // --- 自动化任务流式归档 ---
-      if (target.kind === 'automation') {
-        if (event.type === 'delta' && event.text) {
-          automationOutputsRef.current[event.requestId] =
-            (automationOutputsRef.current[event.requestId] || '') + event.text
-        } else if (event.type === 'done' || event.type === 'error') {
-          const finalOut = automationOutputsRef.current[event.requestId] || ''
-          delete automationOutputsRef.current[event.requestId]
-          setAutomations((prev) => {
-            const next = prev.map((r) =>
-              r.id === target.ruleId
-                ? {
-                    ...r,
-                    lastStatus: event.type === 'error' ? ('error' as const) : ('done' as const),
-                    lastOutput: event.type === 'done' ? finalOut : r.lastOutput,
-                    lastError: event.type === 'error' ? event.text || '执行失败' : undefined,
-                  }
-                : r,
-            )
-            try {
-              localStorage.setItem('ai-desk-automations', JSON.stringify(next))
-            } catch {
-              // ignore
-            }
-            return next
-          })
-          if (event.type === 'done' && target.autoSaveDraft && finalOut.trim()) {
-            void window.aiDesk
-              ?.saveLocalDraft?.({
-                title: `自动化_${target.ruleName}`,
-                content: finalOut,
-                copyAttachments: false,
-              })
-              .then((saved) => {
-                if (saved?.ok) showToast(`自动化产出已自动存草稿：${saved.fileName}`)
-              })
-              .catch(() => {})
-          }
-        }
-      }
-
-      // --- 同步更新「子智能体」注册表（保留手动停止的 stopped 状态！） ---
-      if ('subagentId' in target && target.subagentId) {
-        const subId = target.subagentId
-        setSubagents((prev) =>
-          prev.map((s) => {
-            if (s.id !== subId) return s
-            if (event.type === 'delta' && event.text)
-              return { ...s, output: s.output + event.text }
-            if (event.type === 'done')
-              return {
-                ...s,
-                status: event.cancelled || s.status === 'stopped' ? 'stopped' : 'done',
-                requestId: null,
-                elapsedMs: event.elapsedMs,
-              }
-            if (event.type === 'error')
-              return {
-                ...s,
-                status: 'error',
-                requestId: null,
-                errorText: event.text || '执行失败',
-                elapsedMs: event.elapsedMs,
-              }
-            return s
-          }),
-        )
-      }
-
-      // --- 收尾：更新后台任务（保留手动停止状态）、清理活跃表、触发后台桌面通知 ---
+      // --- 收尾：清理活跃表、刷新状态、触发后台桌面通知 ---
       if (event.type === 'done' || event.type === 'error') {
-        setTasks((prev) =>
-          prev.map((t) =>
-            t.requestId === event.requestId
-              ? {
-                  ...t,
-                  status:
-                    event.type === 'error'
-                      ? 'error'
-                      : event.cancelled || t.status === 'stopped'
-                        ? 'stopped'
-                        : 'done',
-                  elapsedMs: event.elapsedMs,
-                  output: event.type === 'error' ? event.text : t.output,
-                }
-              : t,
-          ),
-        )
+        flushPendingThreadDeltas()
         if (diffAuditReqIdRef.current === event.requestId) {
           diffAuditReqIdRef.current = null
         }
@@ -1101,8 +929,12 @@ export default function App() {
         )
       }
     })
-    return unsubscribe
-  }, [applyHealthList, refreshQuotas, updateTaskByRequestId])
+    return () => {
+      if (deltaRafId !== null) cancelAnimationFrame(deltaRafId)
+      if (rawLogTimer !== null) clearTimeout(rawLogTimer)
+      unsubscribe()
+    }
+  }, [applyHealthList, refreshQuotas])
 
   // 提取当前会话的全部 Artifact
   const threadArtifacts = useMemo(() => {
@@ -1274,7 +1106,6 @@ export default function App() {
         delete next[requestId]
         return next
       })
-      updateTaskByRequestId(requestId, { status: 'error', output: res.error })
       setThreads((prev) =>
         prev.map((th) =>
           th.id === activeThread.id
@@ -1845,56 +1676,6 @@ export default function App() {
     }
   }
 
-  // 右侧「子智能体」面板并行派遣后台只读子智能体
-  const handleDispatchHelperSubagent = async (params: {
-    agentId: AgentId
-    role: string
-    prompt: string
-  }) => {
-    if (!window.aiDesk) return
-    const requestId = makeId('helper')
-    const subagentId = makeId('sub')
-    const target: RequestTarget = {
-      kind: 'helper_subagent',
-      subagentId,
-      agentId: params.agentId,
-    }
-    requestTargetsRef.current[requestId] = target
-    setRunningRequests((prev) => ({ ...prev, [requestId]: target }))
-
-    addSubagentRecord({
-      id: subagentId,
-      requestId,
-      role: params.role,
-      kind: 'helper',
-      agentId: params.agentId,
-      promptPreview: params.prompt.slice(0, 60),
-      status: 'running',
-      output: '',
-      createdAt: Date.now(),
-    })
-    addTaskRecord({
-      id: makeId('tk'),
-      requestId,
-      title: `子智能体 · ${params.role} (${getAgentMeta(params.agentId).shortLabel})`,
-      category: 'cli',
-      status: 'running',
-      detail: params.prompt.slice(0, 100),
-      createdAt: Date.now(),
-    })
-
-    const res = await window.aiDesk.runPrompt({
-      requestId,
-      agentId: params.agentId,
-      prompt: `[并行只读子智能体 · 角色：${params.role}] 请仅作只读分析与调研，不要修改任何文件：\n\n${params.prompt}`,
-      cwd: currentWorkspace,
-      mode: 'safe',
-    })
-    if (!res.ok) {
-      clearFailedRequest(requestId, res.error, subagentId)
-    }
-  }
-
   // AI 一键生成规范 Git Commit Message（含 !res.ok 立即失败与 30s 超时保护，绝不假死！）
   const handleGenerateCommitMessage = async (diffText: string): Promise<string> => {
     if (!window.aiDesk) return ''
@@ -1948,33 +1729,12 @@ export default function App() {
     })
   }
 
-  // 终端命令纳入后台任务实时追踪
+  // 终端快捷执行命令
   const handleTrackBackgroundCommand = async (commandLine: string, cwd: string) => {
-    const taskId = makeId('tk-sh')
-    addTaskRecord({
-      id: taskId,
-      title: `$ ${commandLine}`,
-      category: 'shell',
-      status: 'running',
-      detail: cwd,
-      createdAt: Date.now(),
-    })
     if (!window.aiDesk) {
-      return { ok: false, stdout: '', stderr: '未在 Electron 中运行', exitCode: 1 }
+      return { ok: false, stdout: '', stderr: '未连接到后端服务', exitCode: 1 }
     }
     const res = await window.aiDesk.runWorkspaceCommand(cwd, commandLine)
-    setTasks((prev) =>
-      prev.map((t) =>
-        t.id === taskId
-          ? {
-              ...t,
-              status: res.ok ? 'done' : 'error',
-              elapsedMs: res.elapsedMs,
-              output: [res.stdout, res.stderr].filter(Boolean).join('\n').slice(0, 4000),
-            }
-          : t,
-      ),
-    )
     setRefreshSignal((s) => s + 1)
     return res
   }
@@ -1982,12 +1742,6 @@ export default function App() {
   const handleStopRequestById = async (requestId: string) => {
     if (!window.aiDesk) return
     await window.aiDesk.cancelRun(requestId)
-    updateTaskByRequestId(requestId, { status: 'stopped' })
-    setSubagents((prev) =>
-      prev.map((s) =>
-        s.requestId === requestId ? { ...s, status: 'stopped', requestId: null } : s,
-      ),
-    )
   }
 
   const handleStopCurrent = async () => {
@@ -2092,7 +1846,6 @@ export default function App() {
   // 斜杠命令处理器
   const handleSlashCommand = (cmd: SlashCmdId) => {
     if (cmd === 'arena') setArenaMode(true)
-    else if (cmd === 'prompt') setPromptsOpen(true)
     else if (cmd === 'checkpoint') void handleQuickCheckpoint()
     else if (cmd === 'clear') {
       setInput('')
@@ -2117,17 +1870,25 @@ export default function App() {
     }
   }
 
-  const handlePickWorkspace = async () => {
-    if (!window.aiDesk) return
-    const chosen = await window.aiDesk.pickWorkspace()
+  const handlePickWorkspace = () => {
+    setWorkspacePickerOpen(true)
+  }
+
+  const handleApplyWorkspace = (chosen: string, setAsDefault = false) => {
     if (!chosen) return
+    if (setAsDefault) {
+      setDefaultWorkspace(chosen)
+    }
     if (activeThread) {
       updateActiveThread((th) => ({ ...th, workspace: chosen, updatedAt: Date.now() }))
     } else {
       setDefaultWorkspace(chosen)
     }
     setRefreshSignal((s) => s + 1)
-    showToast(`已切换工作目录：${chosen.split(/[\\/]/).pop()}`)
+    const label = /^gdrive:\/\//i.test(chosen)
+      ? `☁️ ${chosen}`
+      : chosen.split(/[\\/]/).filter(Boolean).pop() || chosen
+    showToast(`已切换工作区：${label}`)
   }
 
   const handleQuickCheckpoint = async () => {
@@ -2266,18 +2027,7 @@ export default function App() {
         onSelect: () => {
           const next = !arenaMode
           setArenaMode(next)
-          setAutomationsMode(false)
           if (next) pushNavEntry({ view: 'arena' })
-        },
-      },
-      {
-        id: 'act-automations',
-        group: '快捷操作',
-        title: '打开「自动化」工作流与定时任务中心',
-        onSelect: () => {
-          setArenaMode(false)
-          setAutomationsMode(true)
-          pushNavEntry({ view: 'automations' })
         },
       },
       {
@@ -2305,21 +2055,21 @@ export default function App() {
         onSelect: () => setCaptureOpen(true),
       },
       {
-        id: 'act-overview',
+        id: 'act-files',
         group: '右侧工作台',
-        title: '打开右侧「概览」辅助面板',
+        title: '打开右侧「文件」工作台（云端/本地多模态浏览）',
         shortcut: 'Ctrl+B',
         onSelect: () => {
-          setStudioTab('overview')
+          setStudioTab('files')
           setStudioOpen(true)
         },
       },
       {
-        id: 'act-subagents',
+        id: 'act-skills',
         group: '右侧工作台',
-        title: `查看或派遣并行子智能体 (${subagents.length})`,
+        title: '打开右侧「技能与插件」（Skills / MCP / 规则 / ACP）',
         onSelect: () => {
-          setStudioTab('subagents')
+          setStudioTab('plugins')
           setStudioOpen(true)
         },
       },
@@ -2341,7 +2091,7 @@ export default function App() {
       {
         id: 'act-workspace',
         group: '安全与工作区',
-        title: '切换本地工作目录',
+        title: '切换云端 / 本地工作区',
         subtitle: currentWorkspace,
         onSelect: () => void handlePickWorkspace(),
       },
@@ -2391,12 +2141,6 @@ export default function App() {
         },
       },
       {
-        id: 'act-prompts',
-        group: '系统工具',
-        title: '打开个人 Prompt 模板库',
-        onSelect: () => setPromptsOpen(true),
-      },
-      {
         id: 'act-theme',
         group: '外观',
         title: darkMode ? '切换清爽浅色模式' : '切换深色模式',
@@ -2426,7 +2170,6 @@ export default function App() {
         onSelect: () => {
           setActiveThreadId(th.id)
           setArenaMode(false)
-          setAutomationsMode(false)
           setManualArtifacts([])
           setSelectedArtifactId(null)
           pushNavEntry({ view: 'chat', threadId: th.id })
@@ -2441,7 +2184,6 @@ export default function App() {
       handleNewThread,
       pushNavEntry,
       sidebarOpen,
-      subagents.length,
       threads,
       wideMode,
     ],
@@ -2476,23 +2218,16 @@ export default function App() {
           <Sidebar
             threads={threads}
             activeThreadId={activeThread?.id || null}
-            activeView={
-              arenaMode ? 'arena' : automationsMode ? 'automations' : 'chat'
-            }
-            agentsHealth={agentsHealth}
+            activeView={arenaMode ? 'arena' : 'chat'}
             runningThreadIds={runningThreadIds}
             canGoBack={navIndex > 0}
             canGoForward={navIndex >= 0 && navIndex < navHistory.length - 1}
-            activeAutomationsCount={
-              automations.filter((r) => r.enabled && r.intervalMinutes > 0).length
-            }
             onGoBack={handleGoBack}
             onGoForward={handleGoForward}
             onCollapseSidebar={() => setSidebarOpen(false)}
             onSelectThread={(id) => {
               setActiveThreadId(id)
               setArenaMode(false)
-              setAutomationsMode(false)
               setManualArtifacts([])
               setSelectedArtifactId(null)
               pushNavEntry({ view: 'chat', threadId: id })
@@ -2500,13 +2235,7 @@ export default function App() {
             onNewThread={handleNewThread}
             onEnterArena={() => {
               setArenaMode(true)
-              setAutomationsMode(false)
               pushNavEntry({ view: 'arena' })
-            }}
-            onEnterAutomations={() => {
-              setArenaMode(false)
-              setAutomationsMode(true)
-              pushNavEntry({ view: 'automations' })
             }}
             onOpenPlugins={() => {
               setStudioTab('plugins')
@@ -2563,9 +2292,7 @@ export default function App() {
         {/* 中央核心舞台（必须带 min-h-0 overflow-hidden，根治长文本撑爆视口/锁死滚动！） */}
         <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <TopBar
-            activeView={
-              arenaMode ? 'arena' : automationsMode ? 'automations' : 'chat'
-            }
+            activeView={arenaMode ? 'arena' : 'chat'}
             sidebarOpen={sidebarOpen}
             canGoBack={navIndex > 0}
             canGoForward={navIndex >= 0 && navIndex < navHistory.length - 1}
@@ -2606,7 +2333,6 @@ export default function App() {
             onToggleStudio={() => setStudioOpen((v) => !v)}
             onSaveDraft={openSaveDraftForCurrent}
             onQuickCheckpoint={() => void handleQuickCheckpoint()}
-            onOpenPrompts={() => setPromptsOpen(true)}
             onTogglePinWindow={() => {
               const next = !alwaysOnTop
               setAlwaysOnTop(next)
@@ -2643,21 +2369,6 @@ export default function App() {
               onClearArena={() => void handleClearArena()}
               onOpenArtifact={handleOpenArtifact}
               onOpenLightbox={setLightbox}
-            />
-          ) : automationsMode ? (
-            <AutomationsView
-              rules={automations}
-              workspace={currentWorkspace}
-              darkMode={darkMode}
-              onSaveRules={saveAutomations}
-              onRunRule={(rule) => void handleRunAutomation(rule)}
-              onSaveOutputToDraft={(title, content) =>
-                setDraftModal({ open: true, title, content, attachments: [] })
-              }
-              onOpenInChat={(rule) => {
-                handleNewThread(rule.agentId)
-                setInput(rule.prompt)
-              }}
             />
           ) : (
             <ChatPane
@@ -2722,7 +2433,6 @@ export default function App() {
             />
           )}
 
-          {!automationsMode && (
           <Composer
             value={input}
             attachments={attachments}
@@ -2770,20 +2480,26 @@ export default function App() {
             onAttachWorkspaceFile={async (rel) => {
               if (!window.aiDesk || !currentWorkspace) return
               try {
-                const sep = currentWorkspace.includes('\\') ? '\\' : '/'
-                const normRel =
-                  sep === '\\' ? rel.replace(/\//g, '\\') : rel.replace(/\\/g, '/')
-                const full = `${currentWorkspace.replace(/[\\/]+$/, '')}${sep}${normRel}`
-                const att = await window.aiDesk.attachLocalFile(full)
-                setAttachments((prev) =>
-                  prev.some((p) => p.path === att.path) ? prev : [...prev, att],
-                )
+                let att: AttachmentItem | undefined
+                if (/^gdrive:\/\//i.test(currentWorkspace) && window.aiDesk.attachCloudFile) {
+                  att = await window.aiDesk.attachCloudFile(currentWorkspace, rel)
+                } else {
+                  const sep = currentWorkspace.includes('\\') ? '\\' : '/'
+                  const normRel =
+                    sep === '\\' ? rel.replace(/\//g, '\\') : rel.replace(/\\/g, '/')
+                  const full = `${currentWorkspace.replace(/[\\/]+$/, '')}${sep}${normRel}`
+                  att = await window.aiDesk.attachLocalFile(full)
+                }
+                if (att) {
+                  setAttachments((prev) =>
+                    prev.some((p) => p.path === att!.path) ? prev : [...prev, att!],
+                  )
+                }
               } catch {
                 // ignore
               }
             }}
             onOpenCaptureModal={() => setCaptureOpen(true)}
-            onOpenPrompts={() => setPromptsOpen(true)}
             onSlashCommand={handleSlashCommand}
             onOpenLightbox={setLightbox}
             onPreviewAttachment={handlePreviewAttachment}
@@ -2797,10 +2513,9 @@ export default function App() {
             }}
             onStop={() => void handleStopCurrent()}
           />
-          )}
         </main>
 
-        {/* 右侧可调宽「概览与多模态工作台」（严格 h-full min-h-0 满高锁定，永不随聊天滚动偏移） */}
+        {/* 右侧可调宽精简工作台（严格 h-full min-h-0 满高锁定，永不随聊天滚动偏移） */}
         {studioOpen && (
           <>
             <div
@@ -2823,18 +2538,10 @@ export default function App() {
                 selectedArtifactId={selectedArtifactId}
                 onSelectArtifact={setSelectedArtifactId}
                 rawLogs={rawLogs}
-                onClearLogs={() => setRawLogs([])}
-                workspaceFileCount={workspaceFiles.filter((f) => !f.isDir).length}
-                subagents={subagents}
-                tasks={tasks}
-                onDispatchHelperSubagent={(p) => void handleDispatchHelperSubagent(p)}
-                onStopRequest={(reqId) => void handleStopRequestById(reqId)}
-                onClearFinishedTasks={() =>
-                  setTasks((prev) => prev.filter((t) => t.status === 'running'))
-                }
-                onQuoteToComposer={(text) =>
-                  setInput((prev) => (prev ? `${prev}\n\n${text}` : text))
-                }
+                onClearLogs={() => {
+                  rawLogsRef.current = []
+                  setRawLogs([])
+                }}
                 onTrackBackgroundCommand={handleTrackBackgroundCommand}
                 onAttachWorkspaceFile={async (abs) => {
                   if (!window.aiDesk) return
@@ -2883,20 +2590,9 @@ export default function App() {
                 refreshSignal={refreshSignal}
                 isWide={studioWidth >= 560}
                 onToggleWide={() => setStudioWidth((w) => (w >= 560 ? 420 : 620))}
-                messages={activeThread?.messages || []}
                 activeSkills={activeSkills}
                 onToggleActiveSkill={handleToggleActiveSkill}
                 onSkillsLoaded={setAvailableSkills}
-                onJumpToMessage={(msgId) => {
-                  setArenaMode(false)
-                  setAutomationsMode(false)
-                  setJumpToMessageId(msgId)
-                }}
-                onSaveDraft={openSaveDraftForCurrent}
-                onOpenQuota={() => {
-                  setQuotaOpen(true)
-                  void refreshQuotas()
-                }}
                 onNotifyToast={showToast}
                 onWorkspaceMutated={() => setRefreshSignal((s) => s + 1)}
               />
@@ -2932,7 +2628,6 @@ export default function App() {
         }}
         onNewThreadWithAgent={(id) => {
           setArenaMode(false)
-          setAutomationsMode(false)
           if (activeThread && activeThread.messages.length === 0) {
             updateActiveThread((th) => ({ ...th, agentId: id }))
           } else {
@@ -2941,7 +2636,6 @@ export default function App() {
         }}
         onHandoffToAgent={(id) => {
           setArenaMode(false)
-          setAutomationsMode(false)
           void handleHandoffToAgent(id)
         }}
         onCompactThread={() => void handleCompactThread()}
@@ -2972,21 +2666,20 @@ export default function App() {
         initialAttachments={draftModal.attachments}
         onClose={() => setDraftModal((prev) => ({ ...prev, open: false }))}
         onSaved={(savedPath) => {
-          showToast(`已保存到本地草稿：${savedPath}`)
+          showToast(
+            savedPath.startsWith('gdrive://')
+              ? `已保存到 Google Drive 云端：${savedPath}`
+              : `已保存到本地草稿：${savedPath}`,
+          )
         }}
+        onOpenCloudSetup={() => setWorkspacePickerOpen(true)}
       />
 
-      <PromptLibraryModal
-        open={promptsOpen}
-        onClose={() => setPromptsOpen(false)}
-        prompts={prompts}
-        onSavePrompts={(next) => {
-          setPrompts(next)
-          void window.aiDesk?.savePrompts(next)
-        }}
-        onUsePrompt={(text) => {
-          setInput((prev) => (prev ? `${prev}\n${text}` : text))
-        }}
+      <WorkspacePickerModal
+        open={workspacePickerOpen}
+        currentWorkspace={currentWorkspace}
+        onClose={() => setWorkspacePickerOpen(false)}
+        onSelectWorkspace={handleApplyWorkspace}
       />
 
       <CommandPalette

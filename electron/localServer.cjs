@@ -15,8 +15,16 @@ const toolApproval = require('./toolApproval.cjs')
 const screenCapture = require('./screenCapture.cjs')
 const workspaceEngine = require('./workspaceEngine.cjs')
 const checkpointEngine = require('./checkpointEngine.cjs')
+const cloudDriveEngine = require('./cloudDriveEngine.cjs')
 const { isPathSameOrInside, isSafeExistingLocalPath } = require('./pathSafety.cjs')
 
+const pkgVersion = (() => {
+  try {
+    return require('../package.json').version || '0.3.0'
+  } catch {
+    return '0.3.0'
+  }
+})()
 const DEFAULT_HOST = '127.0.0.1'
 const DEFAULT_PORT = Number(process.env.AI_DESK_PORT || 3845)
 const MAX_BODY_BYTES = 36 * 1024 * 1024 // 支持多张高分辨率动漫原图 base64 上传
@@ -180,6 +188,7 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     const draftsCfg = draftsEngine.getDraftsConfig()
     sendJson(res, 200, {
       ok: true,
+      version: pkgVersion,
       service: 'AI Desk Local Multimodal Backend',
       url: `http://${DEFAULT_HOST}:${activePort}`,
       port: activePort,
@@ -236,30 +245,113 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     return true
   }
 
-  // 3. 保存到本地草稿（优先 AI_DESK_DRAFTS_DIR，默认 Documents/AI-Desk-Drafts）
+  // 3. 保存草稿（默认云端优先 + 可选本地镜像 AI_DESK_DRAFTS_DIR）
   if (pathname === '/api/drafts/config' && method === 'GET') {
-    sendJson(res, 200, draftsEngine.getDraftsConfig())
+    const localCfg = draftsEngine.getDraftsConfig()
+    const cloudSt = await cloudDriveEngine.getCloudStatus()
+    sendJson(res, 200, {
+      ...localCfg,
+      cloudConnected: cloudSt.connected,
+      defaultMode: cloudSt.defaultMode,
+      defaultCloudDir: cloudDriveEngine.buildCloudUri(cloudSt.defaultDraftsCloudDir),
+      mirrorDraftsToLocal: cloudSt.mirrorDraftsToLocal,
+    })
     return true
   }
 
   if (pathname === '/api/drafts/list' && method === 'GET') {
     const dir = parsedUrl.searchParams.get('dir') || ''
+    if (cloudDriveEngine.isCloudPath(dir)) {
+      sendJson(res, 200, await cloudDriveEngine.listCloudDrafts(dir))
+      return true
+    }
     sendJson(res, 200, draftsEngine.listLocalDrafts(dir))
     return true
   }
 
   if (pathname === '/api/drafts/save' && method === 'POST') {
     const body = await readJsonBody(req)
+    const dirPath = String(body.dirPath || '')
+    if (body.saveToCloud || cloudDriveEngine.isCloudPath(dirPath)) {
+      const result = await cloudDriveEngine.saveCloudDraft({
+        title: body.title || '',
+        filename: body.filename || '',
+        content: body.content ?? '',
+        cloudDir: cloudDriveEngine.isCloudPath(dirPath) ? dirPath : body.cloudDir || '',
+        attachments: Array.isArray(body.attachments) ? body.attachments : [],
+        copyAttachments: body.copyAttachments !== false,
+        mirrorToLocal: body.mirrorToLocal !== false,
+        localMirrorDir: body.localMirrorDir || '',
+      })
+      sendJson(res, 200, result)
+      return true
+    }
     const result = draftsEngine.saveLocalDraft({
       title: body.title || '',
       filename: body.filename || '',
       content: body.content ?? '',
-      dirPath: body.dirPath || '',
+      dirPath,
       attachments: Array.isArray(body.attachments) ? body.attachments : [],
       copyAttachments: body.copyAttachments !== false,
       overwrite: Boolean(body.overwrite),
     })
     sendJson(res, 200, result)
+    return true
+  }
+
+  // 3b. Google Drive 云端直连引擎（方案 A：rclone OAuth，跨平台默认云端优先）
+  if (pathname === '/api/cloud/status' && method === 'GET') {
+    sendJson(res, 200, await cloudDriveEngine.getCloudStatus())
+    return true
+  }
+
+  if (pathname === '/api/cloud/config' && method === 'POST') {
+    const body = await readJsonBody(req)
+    cloudDriveEngine.updateCloudConfig(body || {})
+    sendJson(res, 200, await cloudDriveEngine.getCloudStatus())
+    return true
+  }
+
+  if (pathname === '/api/cloud/auth/start' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await cloudDriveEngine.startCloudAuth(body.remoteName || ''))
+    return true
+  }
+
+  if (pathname === '/api/cloud/auth/cancel' && method === 'POST') {
+    sendJson(res, 200, cloudDriveEngine.cancelCloudAuth())
+    return true
+  }
+
+  if (pathname === '/api/cloud/folders' && method === 'GET') {
+    const uri = parsedUrl.searchParams.get('uri') || cloudDriveEngine.getDefaultCloudUri()
+    const refresh = parsedUrl.searchParams.get('refresh') === '1'
+    const items = await cloudDriveEngine.listCloudFiles(uri, {
+      recursive: false,
+      dirsOnly: true,
+      forceRefresh: refresh,
+    })
+    sendJson(res, 200, { uri, folders: items })
+    return true
+  }
+
+  if (pathname === '/api/cloud/mkdir' && method === 'POST') {
+    const body = await readJsonBody(req)
+    sendJson(
+      res,
+      200,
+      await cloudDriveEngine.createCloudFolder(
+        body.uri || cloudDriveEngine.getDefaultCloudUri(),
+        body.name || '',
+      ),
+    )
+    return true
+  }
+
+  if (pathname === '/api/cloud/attach' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const att = await cloudDriveEngine.attachCloudFile(body.cwd, body.relPath || '')
+    sendJson(res, 200, rewriteAttachmentAssetUrl(att))
     return true
   }
 
@@ -463,9 +555,10 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     }
     const resolved = path.resolve(rawPath)
     const allowAttachments = isPathSameOrInside(store.getAttachmentsDir(), resolved)
+    const allowCloudCache = isPathSameOrInside(store.getCloudCacheDir(), resolved)
     const allowDrafts = isPathSameOrInside(draftsEngine.getDefaultDraftsDir(), resolved)
     const allowProject = isPathSameOrInside(path.resolve(__dirname, '..'), resolved)
-    if (!allowAttachments && !allowDrafts && !allowProject) {
+    if (!allowAttachments && !allowCloudCache && !allowDrafts && !allowProject) {
       res.writeHead(403)
       res.end('Forbidden')
       return true
@@ -479,25 +572,39 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
     return true
   }
 
-  // 7. 工作区读写、Git、检查点、资源管理器定位
+  // 7. 工作区读写（透明支持 gdrive:// 云端优先工作区 与 本地目录）、Git、检查点、资源管理器定位
   if (pathname === '/api/workspace/default' && method === 'GET') {
-    const defaultDrafts = draftsEngine.getDefaultDraftsDir()
-    const def = fs.existsSync(defaultDrafts)
-      ? defaultDrafts
-      : path.resolve(__dirname, '..')
+    const def = cloudDriveEngine.getDefaultWorkspaceUriOrPath()
     sendJson(res, 200, { cwd: def })
     return true
   }
 
   if (pathname === '/api/workspace/files' && method === 'GET') {
-    const cwd = parsedUrl.searchParams.get('cwd') || draftsEngine.getDefaultDraftsDir()
+    const cwd =
+      parsedUrl.searchParams.get('cwd') ||
+      cloudDriveEngine.getDefaultWorkspaceUriOrPath()
+    if (cloudDriveEngine.isCloudPath(cwd)) {
+      const refresh = parsedUrl.searchParams.get('refresh') === '1'
+      sendJson(
+        res,
+        200,
+        await cloudDriveEngine.listCloudFiles(cwd, {
+          recursive: true,
+          maxDepth: 2,
+          forceRefresh: refresh,
+        }),
+      )
+      return true
+    }
     sendJson(res, 200, await workspaceEngine.listWorkspaceFiles(cwd))
     return true
   }
 
   if (pathname === '/api/workspace/read' && method === 'POST') {
     const body = await readJsonBody(req)
-    const file = await workspaceEngine.readWorkspaceFile(body.cwd, body.relPath)
+    const file = cloudDriveEngine.isCloudPath(body.cwd)
+      ? await cloudDriveEngine.readCloudFile(body.cwd, body.relPath)
+      : await workspaceEngine.readWorkspaceFile(body.cwd, body.relPath)
     if (file.absPath && file.assetUrl) {
       file.assetUrl = `/api/asset?path=${encodeURIComponent(file.absPath)}`
     }
@@ -507,12 +614,24 @@ async function handleApiRequest(req, res, parsedUrl, distDir) {
 
   if (pathname === '/api/workspace/save' && method === 'POST') {
     const body = await readJsonBody(req)
+    if (cloudDriveEngine.isCloudPath(body.cwd)) {
+      sendJson(
+        res,
+        200,
+        await cloudDriveEngine.writeCloudFile(body.cwd, body.relPath, body.content),
+      )
+      return true
+    }
     sendJson(res, 200, await workspaceEngine.saveWorkspaceFile(body.cwd, body.relPath, body.content))
     return true
   }
 
   if (pathname === '/api/git/status' && method === 'GET') {
     const cwd = parsedUrl.searchParams.get('cwd') || ''
+    if (cloudDriveEngine.isCloudPath(cwd)) {
+      sendJson(res, 200, { isGitRepo: false, branch: null, files: [], worktrees: [] })
+      return true
+    }
     sendJson(res, 200, await workspaceEngine.getGitStatus(cwd))
     return true
   }
@@ -723,6 +842,7 @@ function startLocalServer(options = {}) {
 }
 
 function stopLocalServer() {
+  cliRunner.shutdown()
   if (!activeServer) return
   for (const res of sseClients) {
     try {
@@ -743,6 +863,7 @@ function stopLocalServer() {
 function getServerInfo() {
   return {
     running: Boolean(activeServer),
+    version: pkgVersion,
     url: `http://${DEFAULT_HOST}:${activePort}`,
     port: activePort,
     geminiApiConfigured: geminiApi.hasGeminiApiKey(),
@@ -752,6 +873,14 @@ function getServerInfo() {
 
 // 支持作为独立轻量后端直接运行：`node electron/localServer.cjs`
 if (require.main === module) {
+  const gracefulShutdown = () => {
+    stopLocalServer()
+    process.exit(0)
+  }
+  process.once('SIGINT', gracefulShutdown)
+  process.once('SIGTERM', gracefulShutdown)
+  process.once('exit', () => cliRunner.shutdown())
+
   store.setDataRoot(getDefaultDataRoot())
   startLocalServer().then((info) => {
     if (!info.ok) {
@@ -760,7 +889,7 @@ if (require.main === module) {
     }
     const status = getServerInfo()
     console.log(
-      `[AI Desk Local Server] 已启动: ${info.url} | GEMINI_API_KEY=${status.geminiApiConfigured ? 'OK' : 'MISSING'} | Drafts=${status.defaultDraftsDir}`,
+      `[AI Desk Local Server v${pkgVersion}] 已启动: ${info.url} | GEMINI_API_KEY=${status.geminiApiConfigured ? 'OK' : 'MISSING'} | Drafts=${status.defaultDraftsDir}`,
     )
   })
 }

@@ -85,18 +85,24 @@ export function FilesTab({
   const [entries, setEntries] = useState<WorkspaceFileEntry[]>([])
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(false)
+  const [listError, setListError] = useState<string | null>(null)
   const [selectedFile, setSelectedFile] = useState<WorkspaceFileContent | null>(null)
   const [readError, setReadError] = useState<string | null>(null)
   const [csvRawMode, setCsvRawMode] = useState(false)
   const [csvSort, setCsvSort] = useState<{ col: number; asc: boolean } | null>(null)
   const [mdRawMode, setMdRawMode] = useState(false)
+  const isCloudWorkspace = /^gdrive:\/\//i.test(workspace || '')
 
   const loadFiles = useCallback(async () => {
     if (!workspace || !window.aiDesk) return
     setLoading(true)
+    setListError(null)
     try {
       const list = await window.aiDesk.listWorkspaceFiles(workspace)
       setEntries(list)
+    } catch (err) {
+      setEntries([])
+      setListError(err instanceof Error ? err.message : '加载目录失败')
     } finally {
       setLoading(false)
     }
@@ -232,14 +238,27 @@ export function FilesTab({
 
       {/* 上半：文件列表；下半：选中文件的多模态阅读器 */}
       <div className="flex min-h-0 flex-1 flex-col divide-y divide-stone-200/80 overflow-hidden dark:divide-zinc-800">
+        {isCloudWorkspace && (
+          <div className="flex shrink-0 items-center justify-between bg-sky-50/80 px-3 py-1.5 text-[11px] text-sky-700 dark:bg-sky-500/10 dark:text-sky-300">
+            <span className="truncate font-medium">
+              ☁️ Google Drive 云端直连 · <code className="font-mono">{workspace}</code>
+            </span>
+          </div>
+        )}
         <div className={`${selectedFile ? 'h-48' : 'flex-1'} shrink-0 overflow-y-auto p-2`}>
-          {filtered.length === 0 ? (
+          {listError ? (
+            <div className="px-4 py-8 text-center text-xs leading-relaxed text-amber-700 dark:text-amber-300">
+              {isCloudWorkspace
+                ? '尚未完成 Google Drive 授权或云端连接失败。请点击顶部蓝色「☁️ 云端」按钮一键浏览器授权。'
+                : listError}
+            </div>
+          ) : filtered.length === 0 ? (
             <div className="px-4 py-10 text-center text-xs leading-relaxed text-stone-400">
               {entries.length === 0 ? (
                 <>
                   当前目录（<code className="font-mono">{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</code>）为空。
                   <br />
-                  可点击顶部目录按钮切换到代码项目，或使用「存草稿」写入此目录。
+                  可点击顶部工作区按钮切换云端/本地目录，或使用「存草稿」写入此目录。
                 </>
               ) : (
                 '暂无匹配文件'

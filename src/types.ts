@@ -6,14 +6,11 @@ export type ExecutionMode = 'safe' | 'edit' | 'auto'
 export type ThreadStatus = 'active' | 'done'
 
 export type DrawerTab =
-  | 'overview'
-  | 'review'
   | 'files'
-  | 'terminal'
-  | 'browser'
   | 'plugins'
-  | 'subagents'
-  | 'tasks'
+  | 'review'
+  | 'browser'
+  | 'terminal'
 
 export interface SubagentRunRecord {
   id: string
@@ -276,11 +273,15 @@ export interface WorkspaceFileEntry {
   isDir: boolean
   size: number
   ext?: string
+  modTime?: string | null
+  mimeType?: string | null
+  cloudUri?: string
 }
 
 export interface WorkspaceFileContent {
   relPath: string
   absPath: string
+  cloudUri?: string
   kind: 'text' | 'csv' | 'image' | 'pdf' | 'audio' | 'video' | 'binary'
   ext?: string
   size: number
@@ -406,6 +407,35 @@ export interface DraftsConfig {
   defaultDir: string
   resolvedDir: string
   exists: boolean
+  cloudConnected?: boolean
+  defaultMode?: 'cloud' | 'local'
+  defaultCloudDir?: string
+  mirrorDraftsToLocal?: boolean
+}
+
+export interface CloudRemoteInfo {
+  name: string
+  type: string
+}
+
+export interface CloudDriveStatus {
+  provider: 'google-drive'
+  rcloneInstalled: boolean
+  rclonePath: string | null
+  rcloneVersion: string | null
+  connected: boolean
+  remoteName: string
+  remotes: CloudRemoteInfo[]
+  defaultMode: 'cloud' | 'local'
+  defaultCloudRoot: string
+  defaultCloudUri: string
+  defaultDraftsCloudDir: string
+  mirrorDraftsToLocal: boolean
+  localMirrorDir: string
+  proxyStatus: string
+  authState: 'idle' | 'authorizing' | 'connected' | 'error'
+  authUrl: string | null
+  authMessage: string
 }
 
 export interface LocalDraftFile {
@@ -420,6 +450,10 @@ export interface SaveLocalDraftPayload {
   filename?: string
   content: string
   dirPath?: string
+  cloudDir?: string
+  saveToCloud?: boolean
+  mirrorToLocal?: boolean
+  localMirrorDir?: string
   attachments?: AttachmentItem[]
   copyAttachments?: boolean
   overwrite?: boolean
@@ -427,11 +461,17 @@ export interface SaveLocalDraftPayload {
 
 export interface SaveLocalDraftResult {
   ok: boolean
+  isCloud?: boolean
   path: string
+  cloudUri?: string
   fileName: string
-  dir: string
+  dir?: string
+  dirPath?: string
+  localMirrorPath?: string | null
+  sha256?: string
   bytes: number
-  copiedImagesCount: number
+  copiedImagesCount?: number
+  copiedImages?: number
 }
 
 export interface LocalServerInfo {
@@ -457,6 +497,32 @@ export interface AiDeskBridge {
   ) => Promise<{ dir: string; exists: boolean; files: LocalDraftFile[] }>
   saveLocalDraft?: (payload: SaveLocalDraftPayload) => Promise<SaveLocalDraftResult>
   pickDraftsDir?: (currentDir?: string) => Promise<string | null>
+  getCloudStatus?: () => Promise<CloudDriveStatus>
+  updateCloudConfig?: (patch: {
+    defaultMode?: 'cloud' | 'local'
+    remoteName?: string
+    defaultCloudRoot?: string
+    defaultDraftsCloudDir?: string
+    mirrorDraftsToLocal?: boolean
+  }) => Promise<CloudDriveStatus>
+  startCloudAuth?: (remoteName?: string) => Promise<{
+    ok: boolean
+    state?: string
+    remoteName?: string
+    authUrl?: string | null
+    message?: string
+    error?: string
+  }>
+  cancelCloudAuth?: () => Promise<{ ok: boolean }>
+  listCloudFolders?: (
+    uri?: string,
+    refresh?: boolean,
+  ) => Promise<{ uri: string; folders: WorkspaceFileEntry[] }>
+  createCloudFolder?: (
+    uri: string,
+    name: string,
+  ) => Promise<{ ok: boolean; cloudUri: string; rcloneSpec: string }>
+  attachCloudFile?: (cwd: string, relPath: string) => Promise<AttachmentItem>
   pingAgent: (agentId: AgentId, cwd: string) => Promise<PingResult>
   loadCustomAcpAgents: () => Promise<CustomAcpAgent[]>
   saveCustomAcpAgents: (list: CustomAcpAgent[]) => Promise<boolean>

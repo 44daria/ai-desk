@@ -4,6 +4,7 @@ const os = require('os')
 const path = require('path')
 const cliRunner = require('./cliRunner.cjs')
 const { isPathSameOrInside } = require('./pathSafety.cjs')
+const systemProxy = require('./systemProxy.cjs')
 
 function parseFrontmatter(markdown) {
   const raw = String(markdown || '')
@@ -268,7 +269,12 @@ async function runAgySubcommand(args, timeoutMs = 15000) {
     execFile(
       agy.path,
       args,
-      { timeout: timeoutMs, windowsHide: true, encoding: 'utf8' },
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        encoding: 'utf8',
+        env: systemProxy.buildCliEnv(),
+      },
       (err, stdout, stderr) => {
         resolve({
           ok: !err,
